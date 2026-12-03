@@ -549,8 +549,30 @@ public:
         vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
         StoreCachedShader(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, &rootsig, "vs_main", vs_data);
       }
-      auto vs_lib = metal.newLibrary(vs_data, err);
-      vs_func = vs_lib.newFunction("vs_main");
+      auto vs_lib = vs_data ? metal.newLibrary(vs_data, err) : WMT::Reference<WMT::Library>{};
+      vs_func = vs_lib ? vs_lib.newFunction("vs_main") : WMT::Reference<WMT::Function>{};
+      if (!vs_func) {
+        DumpShader(
+            "vs", pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
+        );
+        if (SM50Compile(
+                shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
+            )) {
+          ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
+          DumpFailedShader(
+              "vs", pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
+          );
+          return E_FAIL;
+        }
+        SM50_COMPILED_BITCODE vs_bitcode_compiled;
+        SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+        vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
+        StoreCachedShader(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, &rootsig, "vs_main", vs_data);
+        vs_lib = metal.newLibrary(vs_data, err);
+        vs_func = vs_lib ? vs_lib.newFunction("vs_main") : WMT::Reference<WMT::Function>{};
+        if (!vs_func)
+          return E_FAIL;
+      }
     } else {
       ERR("no vertex shader");
       return E_INVALIDARG;
@@ -615,8 +637,30 @@ public:
         ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
         StoreCachedShader(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, &rootsig, ps_name.c_str(), ps_data);
       }
-      auto ps_lib = metal.newLibrary(ps_data, err);
-      ps_func = ps_lib.newFunction(ps_name.c_str());
+      auto ps_lib = ps_data ? metal.newLibrary(ps_data, err) : WMT::Reference<WMT::Library>{};
+      ps_func = ps_lib ? ps_lib.newFunction(ps_name.c_str()) : WMT::Reference<WMT::Function>{};
+      if (!ps_func) {
+        DumpShader(
+            "ps", pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
+        );
+        if (SM50Compile(
+                shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+            )) {
+          ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
+          DumpFailedShader(
+              "ps", pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
+          );
+          return E_FAIL;
+        }
+        SM50_COMPILED_BITCODE ps_bitcode_compiled;
+        SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+        ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
+        StoreCachedShader(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, &rootsig, ps_name.c_str(), ps_data);
+        ps_lib = metal.newLibrary(ps_data, err);
+        ps_func = ps_lib ? ps_lib.newFunction(ps_name.c_str()) : WMT::Reference<WMT::Function>{};
+        if (!ps_func)
+          return E_FAIL;
+      }
     }
 
     // PSO

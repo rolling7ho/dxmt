@@ -2023,10 +2023,13 @@ Converter::EmitTertiary(const CallInst &Call) {
 
   switch (auto OpId = *Op) {
   case kOpFMad: {
-    // mad may be fused unless the shader marked it precise
+    // Only permit FMA contraction (never nnan/ninf/nsz/reassoc) unless marked precise or defused
     llvm::IRBuilder<>::FastMathFlagGuard Guard(ir);
-    if (!Call.getMetadata("dx.precise"))
-      ir.setFastMathFlags(llvm::FastMathFlags::getFast());
+    if (!Call.getMetadata("dx.precise") && !air.defuseFma()) {
+      llvm::FastMathFlags FMF;
+      FMF.setAllowContract(true);
+      ir.setFastMathFlags(FMF);
+    }
     return ir.CreateFAdd(ir.CreateFMul(*A, *B), *C);
   }
   case kOpFma:

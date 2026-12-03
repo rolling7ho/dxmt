@@ -95,18 +95,29 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     CommittingScope(MTLD3D12CommandQueueImpl *queue) :
         queue(queue),
         lock(queue->mutex_commit_),
-        seq(queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed)),
-        inflight(&queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize]),
         pool(WMT::MakeAutoreleasePool()) {
-      inflight->cmdbuf = queue->queue_.commandBuffer();
+      AcquireNextSlot();
     };
+
+    void
+    AcquireNextSlot() {
+      while (true) {
+        auto cur = queue->inflight_cmdbuf_count_.load(std::memory_order_acquire);
+        if (cur < kCommandQueueSize)
+          break;
+        queue->inflight_cmdbuf_count_.wait(cur, std::memory_order_acquire);
+      }
+      seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
+      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
+      inflight->cmdbuf = queue->queue_.commandBuffer();
+    }
 
     void
     Commit() {
       inflight->cmdbuf.commit();
+      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
       queue->inflight_cmdbuf_seq_.notify_one();
-      queue->inflight_cmdbuf_count_.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Commits what's encoded so far, so the GPU can start on it, and continues in a new
@@ -114,10 +125,7 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
     void
     Rotate() {
       Commit();
-      queue->inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
-      seq = queue->inflight_cmdbuf_seq_.load(std::memory_order_relaxed);
-      inflight = &queue->inflight_cmdbuf_pool_[seq % kCommandQueueSize];
-      inflight->cmdbuf = queue->queue_.commandBuffer();
+      AcquireNextSlot();
     }
 
     ~CommittingScope() {
@@ -127,7 +135,6 @@ class MTLD3D12CommandQueueImpl : public MTLD3D12Pageable<MTLD3D12CommandQueue, I
 
   CommittingScope
   StartCommitting() {
-    inflight_cmdbuf_count_.wait(kCommandQueueSize, std::memory_order_acquire);
     return CommittingScope(this);
   }
 
@@ -140,7 +147,8 @@ public:
     MTLD3D12CommandQueue *self = this;
     device_->preencode_queue.compare_exchange_strong(self, nullptr);
     std::lock_guard<dxmt::mutex> lock(mutex_commit_);
-    inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.fetch_add(1));
+    inflight_cmdbuf_stop_.store(inflight_cmdbuf_seq_.load(std::memory_order_relaxed), std::memory_order_release);
+    inflight_cmdbuf_seq_.fetch_add(1, std::memory_order_release);
     inflight_cmdbuf_seq_.notify_one();
     inflight_cmdbuf_wait_thread_.join();
   }
