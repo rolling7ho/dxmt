@@ -120,6 +120,11 @@ public:
       debug(debug),
       options(options) {}
 
+  bool
+  defuseFma() const {
+    return options.defuseFma;
+  }
+
   /* Texture Operations */
 
   std::pair<Value *, Value *>

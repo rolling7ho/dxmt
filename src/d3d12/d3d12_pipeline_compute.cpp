@@ -83,9 +83,26 @@ public:
 
     WMT::Reference<WMT::Error> err;
 
-    auto cs_lib = metal.newLibrary(cs_data, err);
-
-    auto cs_func = cs_lib.newFunction("cs_main");
+    auto cs_lib = cs_data ? metal.newLibrary(cs_data, err) : WMT::Reference<WMT::Library>{};
+    auto cs_func = cs_lib ? cs_lib.newFunction("cs_main") : WMT::Reference<WMT::Function>{};
+    if (!cs_func) {
+      DumpShader("cs", pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length);
+      if (SM50Compile(shader_cs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&common, "cs_main", &cs_bitcode, &sm50_err)) {
+        ERR("Failed to compile cs shader: ", SM50GetErrorMessageString(sm50_err));
+        DumpFailedShader(
+            "cs", pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
+        );
+        return E_FAIL;
+      }
+      SM50_COMPILED_BITCODE cs_bitcode_compiled;
+      SM50GetCompiledBitcode(cs_bitcode, &cs_bitcode_compiled);
+      cs_data = WMT::MakeDispatchData(cs_bitcode_compiled.Data, cs_bitcode_compiled.Size);
+      StoreCachedShader(pDesc->CS.pShaderBytecode, pDesc->CS.BytecodeLength, &common, "cs_main", cs_data);
+      cs_lib = metal.newLibrary(cs_data, err);
+      cs_func = cs_lib ? cs_lib.newFunction("cs_main") : WMT::Reference<WMT::Function>{};
+      if (!cs_func)
+        return E_FAIL;
+    }
 
     // PSO
     {

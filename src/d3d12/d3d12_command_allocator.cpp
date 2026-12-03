@@ -315,6 +315,12 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     cmd_use_icb_render.usage = WMTResourceUsageRead;
     cmd_use_icb_render.resource = icb;
 
+    auto &cmd_use_heap_render = EncodeRenderCommand<wmtcmd_render_useresource>();
+    cmd_use_heap_render.type = WMTRenderCommandUseResource;
+    cmd_use_heap_render.stages = WMTRenderStageVertex | WMTRenderStageFragment;
+    cmd_use_heap_render.usage = WMTResourceUsageRead;
+    cmd_use_heap_render.resource = gpu_heap_buffer_;
+
     auto &cmd_setpso_render = EncodeRenderCommand<wmtcmd_render_setpso>();
     cmd_setpso_render.type = WMTRenderCommandSetPSO;
     cmd_setpso_render.pso = pPSO->pso;

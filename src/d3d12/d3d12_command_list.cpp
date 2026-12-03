@@ -70,18 +70,44 @@ void FoldClears(EncoderData *entry) {
   static const bool enabled = env::getEnvVar("DXMT_FOLD_CLEARS") != "0";
   if (!enabled)
     return;
-  for (auto pass = entry; pass; pass = pass->next) {
-    if (pass->type != EncoderType::Clear)
+  for (auto pass = entry; pass;) {
+    if (pass->type != EncoderType::Clear) {
+      pass = pass->next;
       continue;
-    // the next pass that does something, past other clears and a render pass's indirect-command prepass
-    EncoderData *next = pass->next;
+    }
+    small_vector<ClearEncoderData *, 8> clears;
+    EncoderData *next = pass;
     while (next && (next->type == EncoderType::Null || next->type == EncoderType::Clear ||
                     (next->type == EncoderType::Compute && next->next && next->next->type == EncoderType::Render &&
-                     next->next->depends_on == next)))
+                     next->next->depends_on == next))) {
+      if (next->type == EncoderType::Clear)
+        clears.push_back(static_cast<ClearEncoderData *>(next));
       next = next->next;
-    if (next && next->type == EncoderType::Render &&
-        FoldClearInto(static_cast<ClearEncoderData *>(pass), static_cast<RenderEncoderData *>(next)))
-      pass->type = EncoderType::Null;
+    }
+    if (next && next->type == EncoderType::Render) {
+      auto *render = static_cast<RenderEncoderData *>(next);
+      // Fold backwards (last-write-wins) so later clears take precedence over earlier ones,
+      // and never fold an earlier clear past an unfolded later clear of the same allocation.
+      for (size_t idx = clears.size(); idx-- > 0;) {
+        auto *clear = clears[idx];
+        auto *alloc = clear->attachment ? clear->attachment->allocation : nullptr;
+        bool blocked_by_later_clear = false;
+        if (alloc) {
+          for (size_t j = idx + 1; j < clears.size(); j++) {
+            if (clears[j]->type == EncoderType::Clear && clears[j]->attachment &&
+                clears[j]->attachment->allocation == alloc) {
+              blocked_by_later_clear = true;
+              break;
+            }
+          }
+        }
+        if (!blocked_by_later_clear && FoldClearInto(clear, render)) {
+          clear->~ClearEncoderData();
+          clear->type = EncoderType::Null;
+        }
+      }
+    }
+    pass = next ? next->next : nullptr;
   }
 }
 } // namespace
@@ -649,7 +675,10 @@ public:
 
   uint64_t
   EncodeRootArgument(MTLD3D12RootSignature *pRootSig, uint64_t const pStaging[64], UINT Count = 1) {
-    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(sizeof(uint64_t) * pRootSig->UploadQwords * Count, 64);
+    auto total_size = sizeof(uint64_t) * pRootSig->UploadQwords * Count;
+    if (total_size == 0)
+      return 0;
+    auto [Ptr, Offset] = allocator_->AllocateGPUHeap(total_size, 64);
     for (unsigned i = 0; i < Count; i++)
       memcpy(
           reinterpret_cast<uint64_t *>(Ptr) + i * pRootSig->UploadQwords, pStaging,
@@ -661,6 +690,8 @@ public:
   uint64_t
   EncodeStaticSamplers(MTLD3D12RootSignature *pRootSig) {
     auto static_sampler_encode_size = sizeof(uint64_t) * pRootSig->NumStaticSamplers * 4;
+    if (static_sampler_encode_size == 0)
+      return 0;
     auto [Ptr, Offset] = allocator_->AllocateGPUHeap(static_sampler_encode_size, 64);
     memcpy(Ptr, pRootSig->EncodedStaticSamplers, static_sampler_encode_size);
     return Offset;
@@ -1355,7 +1386,7 @@ public:
     auto CheckedFlags = Flags & DepthStencilPlanarFlags(AttachmentDesc.Texture->pixelFormat(AttachmentDesc.View));
     if (!CheckedFlags)
       return;
-    if (Rects) {
+    if (RectCount && Rects) {
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, 0, CheckedFlags);
       for (unsigned i = 0; i < RectCount; i++) {
         auto rect = Rects[i];
@@ -1392,7 +1423,7 @@ public:
     auto AttachmentDesc = Heap->GetRenderTarget(Index);
     if (!AttachmentDesc.Texture)
       return;
-    if (Rects) {
+    if (RectCount && Rects) {
       allocator_->clear_rtv_.begin(AttachmentDesc.Texture, AttachmentDesc.View, AttachmentDesc.DepthPlane);
       for (unsigned i = 0; i < RectCount; i++) {
         auto rect = Rects[i];
@@ -1608,6 +1639,8 @@ public:
 
       return;
     }
+    if (MaxCommandCount == 0)
+      return;
     WMTPrimitiveType primitive_type;
     uint32_t cp_count;
     if (!to_metal_primitive_type(topology_, primitive_type, cp_count))
@@ -1629,11 +1662,13 @@ public:
     cmd->index_buffer_format = index_type == WMTIndexTypeUInt32 ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
     if (!encode_binding)
       return;
-    cmd->rootsig_qwords = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
-    cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
-    cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
-    cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr());
-    cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
+    if (rootsig_graphics_) {
+      cmd->rootsig_qwords = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_, MaxCommandCount);
+      cmd->rootsig_qwords += allocator_->gpu_heap_buffer_address_;
+      cmd->rootsig_qwords_stride = rootsig_graphics_->UploadQwords;
+      cmd->static_samplers = EncodeStaticSamplers(rootsig_graphics_.ptr());
+      cmd->static_samplers += allocator_->gpu_heap_buffer_address_;
+    }
     auto [VBOffset, VBStride] = PopulateVertexBufferTable(MaxCommandCount);
     cmd->vertex_buffer = allocator_->gpu_heap_buffer_address_ + VBOffset;
     cmd->vertex_argbuf_stride = VBStride;
