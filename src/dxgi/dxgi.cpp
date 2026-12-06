@@ -53,8 +53,15 @@ static void InitializeVendorExtensionNV() {
 static void InitializeMetalCachePath() {
   if (env::getEnvVar("DXMT_USE_DEFAULT_METAL_CACHE") == "1")
     return;
-  // This is the framework cache (mainly for PSOs), not managed by DXMT
-  auto metal_cache_path = str::format("dxmt/", env::getExeName(), "/com.apple.metal");
+  // Co-locate Apple's Metal framework cache under DXMT_SHADER_CACHE_PATH when configured.
+  std::string metal_cache_path;
+  if (auto cache_root = env::getEnvVar("DXMT_SHADER_CACHE_PATH"); !cache_root.empty() && cache_root.starts_with("/")) {
+    if (!cache_root.ends_with('/'))
+      cache_root += "/";
+    metal_cache_path = cache_root + "com.apple.metal";
+  } else {
+    metal_cache_path = str::format("dxmt/", env::getExeName(), "/com.apple.metal");
+  }
   if (!WMTSetMetalShaderCachePath(metal_cache_path.c_str())) {
     Logger::info("Failed to set Metal cache path, fallback to system default");
   }

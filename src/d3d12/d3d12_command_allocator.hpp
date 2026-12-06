@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "com/com_pointer.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxmt_command_clear.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
@@ -94,6 +95,9 @@ class MTLD3D12CommandAllocatorImpl : public MTLD3D12Pageable<MTLD3D12CommandAllo
   small_vector<EncoderData, 64> encoder_lists_;
 
   small_vector<WMT::Reference<WMT::IndirectCommandBuffer>, 4> icb_;
+
+  std::vector<Com<MTLD3D12GraphicsPipelineState, false>> referenced_render_psos_;
+  std::vector<Com<MTLD3D12ComputePipelineState, false>> referenced_compute_psos_;
 
   ClearUAV<MTLD3D12CommandAllocatorImpl> clear_uav_;
   ClearRTV<MTLD3D12CommandAllocatorImpl> clear_rtv_;
@@ -271,6 +275,46 @@ public:
     assert(copy_temp_version_);
     auto [block, offset] = copy_temp_allocator_.allocate(copy_temp_version_, copy_temp_version_ - 1, Size, Alignment);
     return {block.buffer, offset};
+  }
+
+  void
+  EncodeRenderSetPSO(MTLD3D12GraphicsPipelineState *pPSO) {
+    assert(encoder_current->type == EncoderType::Render);
+    auto &cmd = EncodeRenderCommand<wmtcmd_render_setpso>();
+    cmd.type = WMTRenderCommandSetPSO;
+    if (auto ready_pso = pPSO->TryGetPSO(); ready_pso != nullptr) {
+      cmd.pso = ready_pso;
+      return;
+    }
+    cmd.pso = NULL_OBJECT_HANDLE;
+    auto encoder = static_cast<RenderEncoderData *>(encoder_current);
+    auto *fixup = new (AllocateCPUHeap(sizeof(RenderPSOFixup), alignof(RenderPSOFixup))) RenderPSOFixup();
+    fixup->cmd = &cmd;
+    fixup->pso = pPSO;
+    fixup->next = encoder->pso_fixups;
+    encoder->pso_fixups = fixup;
+    referenced_render_psos_.emplace_back(pPSO);
+  }
+
+  void
+  EncodeComputeSetPSO(MTLD3D12ComputePipelineState *pPSO) {
+    assert(encoder_current->type == EncoderType::Compute);
+    auto &cmd = EncodeComputeCommand<wmtcmd_compute_setpso>();
+    cmd.type = WMTComputeCommandSetPSO;
+    if (auto ready_pso = pPSO->TryGetPSO(); ready_pso != nullptr) {
+      cmd.pso = ready_pso;
+      cmd.threadgroup_size = pPSO->threadgroup_size;
+      return;
+    }
+    cmd.pso = NULL_OBJECT_HANDLE;
+    cmd.threadgroup_size = pPSO->threadgroup_size;
+    auto encoder = static_cast<ComputeEncoderData *>(encoder_current);
+    auto *fixup = new (AllocateCPUHeap(sizeof(ComputePSOFixup), alignof(ComputePSOFixup))) ComputePSOFixup();
+    fixup->cmd = &cmd;
+    fixup->pso = pPSO;
+    fixup->next = encoder->pso_fixups;
+    encoder->pso_fixups = fixup;
+    referenced_compute_psos_.emplace_back(pPSO);
   }
 
   IndirectComputeCommandData *EncodeIndirectComputeCommand(MTLD3D12CommandSignature *pCmdSig, MTLD3D12ComputePipelineState *pPSO, size_t MaxCount);

@@ -3,8 +3,10 @@
 #include "d3d11_pipeline.hpp"
 #include "d3d11_device.hpp"
 #include "d3d11_shader.hpp"
+#include "dxmt_pipeline_stats.hpp"
 #include "log/log.hpp"
 #include <atomic>
+#include <chrono>
 
 namespace dxmt {
 
@@ -47,15 +49,31 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = std::chrono::steady_clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0
+      )
+                    .count();
+      PipelineStats::getInstance().recordStall(us);
+    }
     *pPipeline = {state_};
+  }
+
+  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_};
+    return true;
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
 
     TRACE("Start compiling 1 PSO");
 
-    WMT::Reference<WMT::Error> err;
+    auto pool = WMT::MakeAutoreleasePool();
+    WMT::Error err;
     MTL_COMPILED_SHADER vs, ps;
     if (!VertexShader->GetShader(&vs)) {
       return VertexShader;
@@ -96,7 +114,7 @@ public:
     info.immutable_vertex_buffers = (1 << 16) | (1 << 29) | (1 << 30);
     info.immutable_fragment_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_ = device_->GetDXMTDevice().binaryArchive().createRenderPipeline(device_->GetMTLDevice(), info, err);
 
     if (state_ == nullptr) {
       ERR("Failed to create PSO: ", err.description().getUTF8String());
@@ -151,15 +169,31 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = std::chrono::steady_clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0
+      )
+                    .count();
+      PipelineStats::getInstance().recordStall(us);
+    }
     *pPipeline = {state_};
+  }
+
+  bool TryGetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_};
+    return true;
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
 
     TRACE("Start compiling 1 PSO");
 
-    WMT::Reference<WMT::Error> err;
+    auto pool = WMT::MakeAutoreleasePool();
+    WMT::Error err;
     MTL_COMPILED_SHADER cs;
     if (!ComputeShader->GetShader(&cs)) {
       return ComputeShader;
@@ -172,7 +206,7 @@ public:
     info.tgsize_is_multiple_of_sgwidth = tgsize_is_multiple_of_sgwidth;
     info.immutable_buffers = (1 << 29) | (1 << 30);
 
-    state_ = device_->GetMTLDevice().newComputePipelineState(info, err);
+    state_ = device_->GetDXMTDevice().binaryArchive().createComputePipeline(device_->GetMTLDevice(), info, err);
 
     if (!state_) {
       ERR("Failed to create compute PSO: ", err.description().getUTF8String());

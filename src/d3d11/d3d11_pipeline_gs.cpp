@@ -20,7 +20,9 @@
 #include "airconv_public.h"
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
+#include "dxmt_pipeline_stats.hpp"
 #include "log/log.hpp"
+#include <chrono>
 
 namespace dxmt {
 
@@ -63,13 +65,29 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = std::chrono::steady_clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0
+      )
+                    .count();
+      PipelineStats::getInstance().recordStall(us);
+    }
     *pPipeline = {state_mesh_};
+  }
+
+  bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_mesh_};
+    return true;
   }
 
   ThreadpoolWork *RunThreadpoolWork() {
 
-    WMT::Reference<WMT::Error> err;
+    auto pool = WMT::MakeAutoreleasePool();
+    WMT::Error err;
     MTL_COMPILED_SHADER vs, gs, ps;
 
     if (!VertexShader->GetShader(&vs)) {
@@ -131,7 +149,7 @@ public:
 
     info.raster_sample_count = SampleCount;
 
-    state_mesh_ = device_->GetMTLDevice().newRenderPipelineState(info, err);
+    state_mesh_ = device_->GetDXMTDevice().binaryArchive().createMeshRenderPipeline(device_->GetMTLDevice(), info, err);
 
     if (state_mesh_ == nullptr) {
       ERR("Failed to create mesh PSO: ", err.description().getUTF8String());

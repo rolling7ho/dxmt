@@ -1,4 +1,6 @@
 #import <Foundation/Foundation.h>
+#include <os/lock.h>
+#include <stdlib.h>
 #include "sqlite3.h"
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
@@ -11,16 +13,18 @@
 @interface CacheWriter : NSObject
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version;
 - (void)set:(NSData *)key value:(dispatch_data_t)value;
+- (void)flushSync;
 @end
 
 @interface CacheReader () {
   sqlite3 *_db;
   sqlite3_stmt *_stmt;
+  os_unfair_lock _lock;
 }
 @end
 
-static inline NSString *
-resolve_cache_dir(NSString *path, bool path_is_file) {
+NSString *
+dxmt_resolve_cache_dir(NSString *path, bool path_is_file) {
   if (![path hasPrefix:@"/"]) {
     char buf[PATH_MAX];
     size_t len = confstr(_CS_DARWIN_USER_CACHE_DIR, buf, sizeof(buf));
@@ -43,7 +47,8 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
-    NSString *dbPath = resolve_cache_dir(path, true);
+    _lock = OS_UNFAIR_LOCK_INIT;
+    NSString *dbPath = dxmt_resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheReader] Failed to resolve cache path");
       return nil;
@@ -56,6 +61,9 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       return nil;
     }
 
+    sqlite3_busy_timeout(_db, 5000);
+    sqlite3_exec(_db, "PRAGMA mmap_size=268435456;", NULL, NULL, NULL);
+
     NSString *sqlGet = [NSString stringWithFormat:@"SELECT value FROM %@ WHERE key = ?;", tableName];
     if (sqlite3_prepare_v2(_db, sqlGet.UTF8String, -1, &_stmt, NULL) != SQLITE_OK) {
       NSLog(@"[CacheReader] Failed to prepare SELECT: %s", sqlite3_errmsg(_db));
@@ -67,6 +75,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 }
 
 - (dispatch_data_t)get:(NSData *)key {
+  os_unfair_lock_lock(&_lock);
   sqlite3_reset(_stmt);
   sqlite3_clear_bindings(_stmt);
   sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
@@ -78,6 +87,7 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
     result = dispatch_data_create(bytes, len, nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
   }
   sqlite3_reset(_stmt);
+  os_unfair_lock_unlock(&_lock);
   return result;
 }
 
@@ -91,9 +101,70 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 
 @end
 
+static os_unfair_lock g_writers_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSValue *> *g_live_writers = nil;
+static bool g_atexit_registered = false;
+
+static void
+flush_all_cache_writers_atexit(void) {
+  os_unfair_lock_lock(&g_writers_lock);
+  NSMutableArray<CacheWriter *> *snapshot = nil;
+  if (g_live_writers && g_live_writers.count > 0) {
+    snapshot = [[NSMutableArray alloc] initWithCapacity:g_live_writers.count];
+    for (NSValue *val in g_live_writers) {
+      CacheWriter *writer = (CacheWriter *)[val pointerValue];
+      if (writer) {
+        [snapshot addObject:writer];
+      }
+    }
+  }
+  os_unfair_lock_unlock(&g_writers_lock);
+  for (CacheWriter *writer in snapshot) {
+    [writer flushSync];
+  }
+  [snapshot release];
+}
+
+static void
+register_cache_writer(CacheWriter *writer) {
+  os_unfair_lock_lock(&g_writers_lock);
+  if (!g_live_writers) {
+    g_live_writers = [[NSMutableArray alloc] init];
+  }
+  [g_live_writers addObject:[NSValue valueWithPointer:writer]];
+  if (!g_atexit_registered) {
+    g_atexit_registered = true;
+    atexit(flush_all_cache_writers_atexit);
+  }
+  os_unfair_lock_unlock(&g_writers_lock);
+}
+
+static void
+unregister_cache_writer(CacheWriter *writer) {
+  os_unfair_lock_lock(&g_writers_lock);
+  if (g_live_writers) {
+    NSUInteger idx = [g_live_writers indexOfObject:[NSValue valueWithPointer:writer]];
+    if (idx != NSNotFound) {
+      [g_live_writers removeObjectAtIndex:idx];
+    }
+  }
+  os_unfair_lock_unlock(&g_writers_lock);
+}
+
+typedef struct CachePendingEntry {
+  NSData *key;
+  dispatch_data_t value;
+} CachePendingEntry;
+
 @interface CacheWriter () {
   sqlite3 *_db;
   sqlite3_stmt *_stmt;
+  os_unfair_lock _pending_lock;
+  CachePendingEntry *_pending;
+  size_t _pending_count;
+  size_t _pending_cap;
+  bool _flush_scheduled;
+  dispatch_queue_t _flush_queue;
 }
 @end
 
@@ -101,7 +172,12 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
 
 - (instancetype)initWithPath:(NSString *)path version:(uint64_t)version {
   if ((self = [super init])) {
-    NSString *dbPath = resolve_cache_dir(path, true);
+    _pending_lock = OS_UNFAIR_LOCK_INIT;
+    _pending = NULL;
+    _pending_count = 0;
+    _pending_cap = 0;
+    _flush_scheduled = false;
+    NSString *dbPath = dxmt_resolve_cache_dir(path, true);
     if (!dbPath) {
       NSLog(@"[CacheWriter] Failed to resolve cache path");
       return nil;
@@ -125,8 +201,10 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       return nil;
     }
 
+    sqlite3_busy_timeout(_db, 5000);
     sqlite3_exec(_db, "PRAGMA journal_mode=WAL;", NULL, NULL, NULL);
     sqlite3_exec(_db, "PRAGMA synchronous=NORMAL;", NULL, NULL, NULL);
+    sqlite3_exec(_db, "PRAGMA temp_store=MEMORY;", NULL, NULL, NULL);
 
     NSString *tableName = [NSString stringWithFormat:@"cache_%llu", version];
     NSString *sqlCreate = [NSString stringWithFormat:@"CREATE TABLE IF NOT EXISTS %@ ("
@@ -149,29 +227,129 @@ resolve_cache_dir(NSString *path, bool path_is_file) {
       sqlite3_close(_db);
       return nil;
     }
+
+    dispatch_queue_attr_t attr =
+        dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    _flush_queue = dispatch_queue_create("com.gmac.dxmt.cache_writer", attr);
+    register_cache_writer(self);
   }
   return self;
 }
 
-- (void)set:(NSData *)key value:(dispatch_data_t)value {
-  sqlite3_reset(_stmt);
-  sqlite3_clear_bindings(_stmt);
-  sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+- (void)drainPendingOnQueue {
+  CachePendingEntry *entries = NULL;
+  size_t count = 0;
 
-  const void *bytes = NULL;
-  size_t length = 0;
-  dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
-  sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
+  os_unfair_lock_lock(&_pending_lock);
+  entries = _pending;
+  count = _pending_count;
+  _pending = NULL;
+  _pending_count = 0;
+  _pending_cap = 0;
+  _flush_scheduled = false;
+  os_unfair_lock_unlock(&_pending_lock);
 
-  if (sqlite3_step(_stmt) != SQLITE_DONE) {
-    NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(_db));
+  if (count == 0 || !entries) {
+    free(entries);
+    return;
   }
 
-  dispatch_release(flat);
-  sqlite3_reset(_stmt);
+  bool in_tx = (sqlite3_exec(_db, "BEGIN IMMEDIATE;", NULL, NULL, NULL) == SQLITE_OK);
+  for (size_t i = 0; i < count; i++) {
+    NSData *key = entries[i].key;
+    dispatch_data_t value = entries[i].value;
+
+    sqlite3_reset(_stmt);
+    sqlite3_clear_bindings(_stmt);
+    sqlite3_bind_blob64(_stmt, 1, key.bytes, key.length, SQLITE_STATIC);
+
+    const void *bytes = NULL;
+    size_t length = 0;
+    dispatch_data_t flat = dispatch_data_create_map(value, &bytes, &length);
+    sqlite3_bind_blob64(_stmt, 2, bytes, length, SQLITE_STATIC);
+
+    if (sqlite3_step(_stmt) != SQLITE_DONE) {
+      NSLog(@"[CacheWriter] Failed to insert: %s", sqlite3_errmsg(_db));
+    }
+
+    dispatch_release(flat);
+    sqlite3_reset(_stmt);
+    [key release];
+    dispatch_release(value);
+  }
+  if (in_tx) {
+    if (sqlite3_exec(_db, "COMMIT;", NULL, NULL, NULL) != SQLITE_OK) {
+      sqlite3_exec(_db, "ROLLBACK;", NULL, NULL, NULL);
+    }
+  }
+  free(entries);
+}
+
+- (void)set:(NSData *)key value:(dispatch_data_t)value {
+  if (!key || !value)
+    return;
+  NSData *keyCopy = [key copy];
+  dispatch_retain(value);
+
+  bool schedule_now = false;
+  bool schedule_delayed = false;
+
+  os_unfair_lock_lock(&_pending_lock);
+  if (_pending_count == _pending_cap) {
+    size_t next_cap = _pending_cap ? (_pending_cap * 2) : 64;
+    CachePendingEntry *next = (CachePendingEntry *)realloc(_pending, next_cap * sizeof(CachePendingEntry));
+    if (!next) {
+      os_unfair_lock_unlock(&_pending_lock);
+      [keyCopy release];
+      dispatch_release(value);
+      return;
+    }
+    _pending = next;
+    _pending_cap = next_cap;
+  }
+  _pending[_pending_count].key = keyCopy;
+  _pending[_pending_count].value = value;
+  _pending_count++;
+
+  if (_pending_count >= 32) {
+    schedule_now = true;
+    _flush_scheduled = true;
+  } else if (!_flush_scheduled) {
+    schedule_delayed = true;
+    _flush_scheduled = true;
+  }
+  os_unfair_lock_unlock(&_pending_lock);
+
+  if (schedule_now) {
+    [self retain];
+    dispatch_async(_flush_queue, ^{
+      [self drainPendingOnQueue];
+      [self release];
+    });
+  } else if (schedule_delayed) {
+    [self retain];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), _flush_queue, ^{
+      [self drainPendingOnQueue];
+      [self release];
+    });
+  }
+}
+
+- (void)flushSync {
+  if (!_flush_queue)
+    return;
+  dispatch_sync(_flush_queue, ^{
+    [self drainPendingOnQueue];
+  });
 }
 
 - (void)dealloc {
+  unregister_cache_writer(self);
+  [self flushSync];
+  if (_flush_queue) {
+    dispatch_release(_flush_queue);
+    _flush_queue = NULL;
+  }
   if (_stmt)
     sqlite3_finalize(_stmt);
   if (_db)
@@ -230,7 +408,7 @@ int
 _WMTSetMetalShaderCachePath(void *obj) {
   struct unixcall_setmetalcachepath *params = obj;
   NSString *path = [[NSString alloc] initWithCString:params->path.ptr encoding:NSUTF8StringEncoding];
-  NSString *resolved_path = resolve_cache_dir(path, false);
+  NSString *resolved_path = dxmt_resolve_cache_dir(path, false);
   MTLSetShaderCachePath(resolved_path);
   params->ret_success = [MTLGetShaderCachePath() isEqualToString:resolved_path];
   [path release];

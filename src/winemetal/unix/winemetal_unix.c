@@ -9,9 +9,13 @@
 #include "objc/objc-runtime.h"
 #include <bootstrap.h>
 #include <mach/mach_port.h>
+#include <stdio.h>
+#include <unistd.h>
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
+
+extern NSString *dxmt_resolve_cache_dir(NSString *path, bool path_is_file);
 
 typedef int NTSTATUS;
 #define STATUS_SUCCESS 0
@@ -391,8 +395,11 @@ _MTLDevice_newComputePipelineState(void *obj) {
       (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
   params->ret_error = (obj_handle_t)err;
   if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&err];
+    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)info->binary_archive_for_serialization;
+    NSError *archive_err = NULL;
+    @synchronized(archive) {
+      [archive addComputePipelineFunctionsWithDescriptor:descriptor error:&archive_err];
+    }
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -576,8 +583,11 @@ _MTLDevice_newRenderPipelineState(void *obj) {
                                                                                                 error:&err];
   params->ret_error = (obj_handle_t)err;
   if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                     error:&err];
+    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)info->binary_archive_for_serialization;
+    NSError *archive_err = NULL;
+    @synchronized(archive) {
+      [archive addRenderPipelineFunctionsWithDescriptor:descriptor error:&archive_err];
+    }
   }
   [descriptor release];
   return STATUS_SUCCESS;
@@ -649,9 +659,11 @@ _MTLDevice_newMeshRenderPipelineState(void *obj) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
     if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+      id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)info->binary_archive_for_serialization;
+      NSError *archive_err = NULL;
+      @synchronized(archive) {
+        [archive addMeshRenderPipelineFunctionsWithDescriptor:descriptor error:&archive_err];
+      }
     }
   }
 #endif
@@ -889,6 +901,7 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
   struct unixcall_generic_obj_cmd_noret *params = obj;
   const struct wmtcmd_base *next = params->cmd_head.ptr;
   id<MTLRenderCommandEncoder> encoder = (id<MTLRenderCommandEncoder>)params->encoder;
+  BOOL has_valid_pso = YES;
   while (next) {
     switch ((enum WMTRenderCommandType)next->type) {
     default:
@@ -974,7 +987,12 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTRenderCommandSetPSO: {
       struct wmtcmd_render_setpso *body = (struct wmtcmd_render_setpso *)next;
-      [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      if (body->pso == NULL_OBJECT_HANDLE) {
+        has_valid_pso = NO;
+      } else {
+        has_valid_pso = YES;
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)body->pso];
+      }
       break;
     }
     case WMTRenderCommandSetDSSO: {
@@ -1010,6 +1028,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDraw: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_draw *body = (struct wmtcmd_render_draw *)next;
       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
                   vertexStart:body->vertex_start
@@ -1019,6 +1039,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawIndexed: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_draw_indexed *body = (struct wmtcmd_render_draw_indexed *)next;
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                           indexCount:body->index_count
@@ -1031,6 +1053,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_draw_indirect *body = (struct wmtcmd_render_draw_indirect *)next;
       [encoder drawPrimitives:(MTLPrimitiveType)body->primitive_type
                 indirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
@@ -1038,6 +1062,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawIndexedIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_draw_indexed_indirect *body = (struct wmtcmd_render_draw_indexed_indirect *)next;
       [encoder drawIndexedPrimitives:(MTLPrimitiveType)body->primitive_type
                            indexType:(MTLIndexType)body->index_type
@@ -1048,6 +1074,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawMeshThreadgroups: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_draw_meshthreadgroups *body = (struct wmtcmd_render_draw_meshthreadgroups *)next;
       [encoder drawMeshThreadgroups:MTLSizeMake(
                                         body->threadgroup_per_grid.width, body->threadgroup_per_grid.height,
@@ -1064,6 +1092,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDrawMeshThreadgroupsIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_draw_meshthreadgroups_indirect *body =
           (struct wmtcmd_render_draw_meshthreadgroups_indirect *)next;
       [encoder drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
@@ -1088,6 +1118,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDraw: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw *body = (struct wmtcmd_render_dxmt_geometry_draw *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->warp_count, body->instance_count, 1)
@@ -1096,6 +1128,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndexed: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw_indexed *body = (struct wmtcmd_render_dxmt_geometry_draw_indexed *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
                         offset:body->index_buffer_offset
@@ -1107,6 +1141,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw_indirect *body = (struct wmtcmd_render_dxmt_geometry_draw_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                         offset:body->indirect_args_offset
@@ -1121,6 +1157,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTGeometryDrawIndexedIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_geometry_draw_indexed_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
@@ -1139,6 +1177,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDraw: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw *)next;
       [encoder setObjectBufferOffset:body->draw_arguments_offset atIndex:SM50_BINDING_INDEX_DRAW_ARGUMENTS];
       [encoder drawMeshThreadgroups:MTLSizeMake(body->patch_per_mesh_instance, body->instance_count, 1)
@@ -1147,6 +1187,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDrawIndexed: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *body =
           (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
@@ -1160,6 +1202,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
     }
 
     case WMTRenderCommandDXMTTessellationMeshDrawIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *body = (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->indirect_args_buffer
                         offset:body->indirect_args_offset
@@ -1174,6 +1218,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandDXMTTessellationMeshDrawIndexedIndirect: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *body =
           (struct wmtcmd_render_dxmt_tessellation_mesh_draw_indexed_indirect *)next;
       [encoder setObjectBuffer:(id<MTLBuffer>)body->index_buffer
@@ -1225,6 +1271,8 @@ _MTLRenderCommandEncoder_encodeCommands(void *obj) {
       break;
     }
     case WMTRenderCommandExecuteCommandsInBuffer: {
+      if (!has_valid_pso)
+        break;
       struct wmtcmd_render_executecommands *body = (struct wmtcmd_render_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
                              withRange:NSMakeRange(body->location, body->length)];
@@ -2660,15 +2708,26 @@ static NTSTATUS
 _MTLDevice_newBinaryArchive(void *obj) {
   struct unixcall_mtldevice_newbinaryarchive *params = obj;
   NSString *path_str = NULL;
+  NSString *resolved = NULL;
   NSURL *url = NULL;
   MTLBinaryArchiveDescriptor *desc = [[MTLBinaryArchiveDescriptor alloc] init];
   if (params->url.ptr != NULL) {
     path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-    url = [[NSURL alloc] initFileURLWithPath:path_str];
-    desc.url = url;
+    resolved = dxmt_resolve_cache_dir(path_str, true);
+    if (resolved && [[NSFileManager defaultManager] fileExistsAtPath:resolved]) {
+      url = [[NSURL alloc] initFileURLWithPath:resolved];
+      desc.url = url;
+    }
   }
   NSError *err = NULL;
-  params->ret_archive = (obj_handle_t)[(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
+  id<MTLBinaryArchive> archive = [(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
+  if (!archive && desc.url != nil) {
+    NSLog(@"[BinaryArchive] Failed to load %@ (%@); creating fresh archive", resolved, err);
+    desc.url = nil;
+    err = NULL;
+    archive = [(id<MTLDevice>)params->device newBinaryArchiveWithDescriptor:desc error:&err];
+  }
+  params->ret_archive = (obj_handle_t)archive;
   params->ret_error = (obj_handle_t)err;
   [desc release];
   if (url)
@@ -2682,11 +2741,26 @@ static NTSTATUS
 _MTLBinaryArchive_serialize(void *obj) {
   struct unixcall_mtlbinaryarchive_serialize *params = obj;
   NSString *path_str = [[NSString alloc] initWithCString:params->url.ptr encoding:NSUTF8StringEncoding];
-  NSURL *url = [[NSURL alloc] initFileURLWithPath:path_str];
+  NSString *resolved = dxmt_resolve_cache_dir(path_str, true);
   NSError *err = NULL;
-  [(id<MTLBinaryArchive>)params->archive serializeToURL:url error:&err];
+  if (resolved) {
+    NSString *tmp_path = [NSString stringWithFormat:@"%@.tmp.%d", resolved, (int)getpid()];
+    NSURL *tmp_url = [[NSURL alloc] initFileURLWithPath:tmp_path];
+    id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)params->archive;
+    BOOL ok = NO;
+    @synchronized(archive) {
+      ok = [archive serializeToURL:tmp_url error:&err];
+    }
+    if (ok) {
+      if (rename([tmp_path fileSystemRepresentation], [resolved fileSystemRepresentation]) != 0) {
+        unlink([tmp_path fileSystemRepresentation]);
+      }
+    } else {
+      unlink([tmp_path fileSystemRepresentation]);
+    }
+    [tmp_url release];
+  }
   params->ret_error = (obj_handle_t)err;
-  [url release];
   [path_str release];
   return STATUS_SUCCESS;
 }
@@ -2695,6 +2769,26 @@ static NTSTATUS
 _DispatchData_alloc_init(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
   params->ret = (obj_handle_t)dispatch_data_create((void *)params->handle, params->arg, NULL, NULL);
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_DispatchData_copyBytes(void *obj) {
+  struct unixcall_dispatchdata_copybytes *params = obj;
+  dispatch_data_t data = (dispatch_data_t)params->data;
+  if (!data) {
+    params->ret_size = 0;
+    return STATUS_SUCCESS;
+  }
+  const void *bytes = NULL;
+  size_t length = 0;
+  dispatch_data_t flat = dispatch_data_create_map(data, &bytes, &length);
+  params->ret_size = (uint64_t)length;
+  if (params->dst.ptr && params->dst_size && bytes && length) {
+    size_t to_copy = length < (size_t)params->dst_size ? length : (size_t)params->dst_size;
+    memcpy(params->dst.ptr, bytes, to_copy);
+  }
+  dispatch_release(flat);
   return STATUS_SUCCESS;
 }
 
@@ -2937,9 +3031,11 @@ _MTLDevice_newTileRenderPipelineState(void *obj) {
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
   if (@available(macOS 15, *)) {
     if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addTileRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+      id<MTLBinaryArchive> archive = (id<MTLBinaryArchive>)info->binary_archive_for_serialization;
+      NSError *archive_err = NULL;
+      @synchronized(archive) {
+        [archive addTileRenderPipelineFunctionsWithDescriptor:descriptor error:&archive_err];
+      }
     }
   }
 #endif
@@ -3310,6 +3406,7 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_DispatchData_copyBytes,
 };
 
 #ifndef DXMT_NATIVE
@@ -3460,5 +3557,6 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_DispatchData_copyBytes,
 };
 #endif

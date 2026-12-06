@@ -1331,3 +1331,14 @@ MTLTexture_getBytes(
   params.bytes_per_image = bytes_per_image;
   UNIX_CALL(145, &params);
 }
+
+WINEMETAL_API uint64_t
+DispatchData_copyBytes(obj_handle_t data, void *dst, uint64_t dst_size) {
+  struct unixcall_dispatchdata_copybytes params;
+  params.data = data;
+  WMT_MEMPTR_SET(params.dst, dst);
+  params.dst_size = dst_size;
+  params.ret_size = 0;
+  UNIX_CALL(146, &params);
+  return params.ret_size;
+}

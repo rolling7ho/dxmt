@@ -21,6 +21,7 @@
 #include "d3d12_device.hpp"
 #include "d3d12_pageable.hpp"
 #include "dxgi_interfaces.h"
+#include "dxmt_pipeline_stats.hpp"
 #include "log/log.hpp"
 #include "util_env.hpp"
 #include <atomic>
@@ -321,6 +322,19 @@ public:
         render_pass_info.render_target_width = data->render_target_width;
         render_pass_info.render_target_height = data->render_target_height;
       }
+      static const bool async_pso = env::getEnvVar("DXMT_ASYNC_PSO") == "1";
+      for (auto *fixup = data->pso_fixups; fixup; fixup = fixup->next) {
+        if (fixup->cmd->pso == NULL_OBJECT_HANDLE) {
+          if (async_pso) {
+            auto ready_pso = fixup->pso->TryGetPSO();
+            fixup->cmd->pso = ready_pso;
+            if (!ready_pso)
+              PipelineStats::getInstance().recordAsyncDrawSkipped();
+          } else {
+            fixup->cmd->pso = fixup->pso->WaitAndGetPSO();
+          }
+        }
+      }
       auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
       encoder.waitForFence(fence_, WMTRenderStageVertex);
       encoder.encodeCommands(&data->cmd_head);
@@ -339,6 +353,12 @@ public:
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
+      for (auto *fixup = data->pso_fixups; fixup; fixup = fixup->next) {
+        if (fixup->cmd->pso == NULL_OBJECT_HANDLE) {
+          fixup->cmd->pso = fixup->pso->WaitAndGetPSO();
+          fixup->cmd->threadgroup_size = fixup->pso->threadgroup_size;
+        }
+      }
       auto encoder = cmdbuf.computeCommandEncoder(false);
       encoder.waitForFence(fence_);
       encoder.encodeCommands(&data->cmd_head);

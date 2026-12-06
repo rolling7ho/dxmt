@@ -211,7 +211,7 @@ public:
   virtual MTL_SHADER_REFLECTION &reflection() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *constant_buffers_info() = 0;
   virtual MTL_SM50_SHADER_ARGUMENT *arguments_info() = 0;
-  virtual CompiledShader *get_shader(ShaderVariant variant) = 0;
+  virtual CompiledShader *get_shader(ShaderVariant variant, bool background = false) = 0;
   virtual const Sha1Digest& sha1() = 0;
   virtual void dump() = 0;
 

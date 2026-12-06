@@ -20,11 +20,17 @@
 #include "d3d12_pageable.hpp"
 #include "d3d12_pipeline.hpp"
 #include "dxmt_format.hpp"
+#include "dxmt_pipeline_stats.hpp"
+#include "../d3d10/d3d10_blob.hpp"
 #include "com/com_object.hpp"
 #include "com/com_pointer.hpp"
 #include "sha1/sha1_util.hpp"
 #include "DXBCParser/BlobContainer.h"
 #include "DXBCParser/DXBCUtils.h"
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <vector>
 
 namespace dxmt {
 
@@ -250,10 +256,49 @@ MTLD3D12PipelineState::InitializeShader(
   return S_OK;
 }
 
-class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState> {
+class MTLD3D12GraphicsPipelineStateImpl : public MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>,
+                                          public D3D12PipelineWork {
 protected:
-  MTL_SHADER_REFLECTION ref_vs;
-  MTL_SHADER_REFLECTION ref_ps;
+  struct VertexStageTask : public D3D12PipelineWork {
+    MTLD3D12GraphicsPipelineStateImpl *owner = nullptr;
+    std::atomic_bool done{false};
+
+    D3D12PipelineWork *
+    RunPipelineWork() override {
+      owner->CompileVertexStage();
+      return this;
+    }
+    bool
+    GetIsDone() override {
+      return done.load(std::memory_order_acquire);
+    }
+    void
+    SetIsDone(bool state) override {
+      done.store(state, std::memory_order_release);
+    }
+  };
+
+  struct PixelStageTask : public D3D12PipelineWork {
+    MTLD3D12GraphicsPipelineStateImpl *owner = nullptr;
+    std::atomic_bool done{false};
+
+    D3D12PipelineWork *
+    RunPipelineWork() override {
+      owner->CompilePixelStage();
+      return this;
+    }
+    bool
+    GetIsDone() override {
+      return done.load(std::memory_order_acquire);
+    }
+    void
+    SetIsDone(bool state) override {
+      done.store(state, std::memory_order_release);
+    }
+  };
+
+  MTL_SHADER_REFLECTION ref_vs{};
+  MTL_SHADER_REFLECTION ref_ps{};
 
   WMT::Reference<WMT::DepthStencilState> dsso;
   WMT::Reference<WMT::DepthStencilState> dsso_depth_readonly;
@@ -262,10 +307,36 @@ protected:
   WMT::Reference<WMT::DepthStencilState> dsso_no_stencil;
   WMT::Reference<WMT::DepthStencilState> dsso_readonly_no_stencil;
 
+  WMTRenderPipelineInfo info_{};
+  bool has_ps_ = false;
+  bool dual_source_blending_ = false;
+  bool alpha_to_coverage_requested_ = false;
+  uint32_t sample_mask_ = 0xffffffffu;
+  uint32_t num_rtvs_ = 0;
+
+  std::vector<uint8_t> vs_bytecode_;
+  std::vector<uint8_t> ps_bytecode_;
+  std::vector<SM50_IA_INPUT_ELEMENT> ia_elements_;
+  Com<MTLD3D12RootSignature, false> root_signature_;
+
+  Sha1Digest vs_sha1_{};
+  Sha1Digest ps_sha1_{};
+
+  WMT::Reference<WMT::Function> vs_func_;
+  WMT::Reference<WMT::Function> ps_func_;
+
+  VertexStageTask vs_task_;
+  PixelStageTask ps_task_;
+
+  std::atomic_bool ready_{false};
+  bool async_submitted_ = false;
+
 public:
   MTLD3D12GraphicsPipelineStateImpl(MTLD3D12Device *pDevice) :
       MTLD3D12Pageable<MTLD3D12GraphicsPipelineState>(pDevice) {
     IsComputePipelineState = FALSE;
+    vs_task_.owner = this;
+    ps_task_.owner = this;
   }
 
   bool
@@ -359,14 +430,12 @@ public:
     info.raster_sample_count = pDesc->SampleDesc.Count;
     info.support_indirect_command_buffers = true;
 
-    info.alpha_to_coverage_enabled = pDesc->BlendState.AlphaToCoverageEnable && !ref_ps.PixelShader.HasCoverageOutput;
-
     return S_OK;
   }
 
   void
   InitializeDSSO(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
-    WMTDepthStencilInfo info;
+    WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
     info.depth_write_enabled = false;
     info.front_stencil.enabled = false;
@@ -395,12 +464,11 @@ public:
       info.back_stencil.read_mask = pDesc->DepthStencilState.StencilReadMask;
     }
 
-    auto metal = device_->GetMTLDevice();
-    dsso = metal.newDepthStencilState(info);
+    dsso = device_->GetOrCreateDepthStencilState(info);
     {
       auto info_depth_readonly = info;
       info_depth_readonly.depth_write_enabled = false;
-      dsso_depth_readonly = metal.newDepthStencilState(info_depth_readonly);
+      dsso_depth_readonly = device_->GetOrCreateDepthStencilState(info_depth_readonly);
     }
     {
       auto info_stencil_readonly = info;
@@ -410,7 +478,7 @@ public:
       info_stencil_readonly.front_stencil.stencil_fail_op = WMTStencilOperationKeep;
       info_stencil_readonly.front_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
       info_stencil_readonly.front_stencil.depth_fail_op = WMTStencilOperationKeep;
-      dsso_stencil_readonly = metal.newDepthStencilState(info_stencil_readonly);
+      dsso_stencil_readonly = device_->GetOrCreateDepthStencilState(info_stencil_readonly);
     }
     {
       auto info_readonly = info;
@@ -421,20 +489,20 @@ public:
       info_readonly.front_stencil.stencil_fail_op = WMTStencilOperationKeep;
       info_readonly.front_stencil.depth_stencil_pass_op = WMTStencilOperationKeep;
       info_readonly.front_stencil.depth_fail_op = WMTStencilOperationKeep;
-      dsso_readonly = metal.newDepthStencilState(info_readonly);
+      dsso_readonly = device_->GetOrCreateDepthStencilState(info_readonly);
     }
     {
       auto info_nostencil = info;
       info_nostencil.back_stencil.enabled = false;
       info_nostencil.front_stencil.enabled = false;
-      dsso_no_stencil = metal.newDepthStencilState(info_nostencil);
+      dsso_no_stencil = device_->GetOrCreateDepthStencilState(info_nostencil);
     }
     {
       auto info_nostencil = info;
       info_nostencil.depth_write_enabled = false;
       info_nostencil.back_stencil.enabled = false;
       info_nostencil.front_stencil.enabled = false;
-      dsso_readonly_no_stencil = metal.newDepthStencilState(info_nostencil);
+      dsso_readonly_no_stencil = device_->GetOrCreateDepthStencilState(info_nostencil);
     }
   }
 
@@ -461,6 +529,282 @@ public:
     forced_sample_count = pDesc->RasterizerState.ForcedSampleCount;
   }
 
+  void
+  CompileVertexStage() {
+    auto pool = WMT::MakeAutoreleasePool();
+    auto metal = device_->GetMTLDevice();
+
+    SM50_SHADER_COMMON_DATA common{};
+    common.flags = {};
+    common.type = SM50_SHADER_COMMON;
+    common.metal_version = SM50_SHADER_METAL_310;
+    common.next = nullptr;
+
+    SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout{};
+    data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
+    data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
+    data_ia_layout.num_elements = static_cast<uint32_t>(ia_elements_.size());
+    data_ia_layout.elements = ia_elements_.data();
+    data_ia_layout.slot_mask = slot_mask;
+    data_ia_layout.next = &common;
+
+    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
+    rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+    if (root_signature_) {
+      rootsig.bytecode_length = root_signature_->GetBlob(&rootsig.bytecode);
+    } else {
+      rootsig.bytecode = vs_bytecode_.data();
+      rootsig.bytecode_length = vs_bytecode_.size();
+    }
+    rootsig.next = &data_ia_layout;
+
+    Sha1HashState args_hash;
+    bool cacheable = HashCompileArguments(args_hash, &rootsig, "vs");
+    Sha1Digest args_digest = cacheable ? args_hash.final() : Sha1Digest{};
+    std::string func_name = cacheable ? MakeD3D12FunctionName("vs", vs_sha1_, args_digest) : std::string("vs_main");
+
+    if (cacheable) {
+      if (auto cached_fn = device_->LookupCachedFunction(vs_sha1_, args_digest)) {
+        vs_func_ = std::move(cached_fn);
+        return;
+      }
+    }
+
+    WMT::Error err;
+    WMT::Reference<WMT::DispatchData> vs_data;
+    if (cacheable) {
+      vs_data = LoadCachedShaderByDigest(vs_sha1_, args_digest);
+    }
+    if (vs_data) {
+      auto vs_lib = metal.newLibrary(vs_data, err);
+      vs_func_ = vs_lib ? vs_lib.newFunction(func_name.c_str()) : WMT::Reference<WMT::Function>{};
+      if (vs_func_) {
+        if (cacheable)
+          device_->StoreCachedFunction(vs_sha1_, args_digest, vs_func_);
+        return;
+      }
+    }
+
+    SM50Shader shader_vs;
+    D3D12_SHADER_BYTECODE bc{vs_bytecode_.data(), vs_bytecode_.size()};
+    if (FAILED(InitializeShader(bc, &shader_vs, &ref_vs)))
+      return;
+
+    DumpShader("vs", vs_bytecode_.data(), vs_bytecode_.size(), rootsig.bytecode, rootsig.bytecode_length);
+
+    SM50ShaderBitcode vs_bitcode;
+    SM50Error sm50_err;
+    auto t0 = std::chrono::steady_clock::now();
+    if (SM50Compile(
+            shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, func_name.c_str(), &vs_bitcode, &sm50_err
+        )) {
+      ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
+      DumpFailedShader("vs", vs_bytecode_.data(), vs_bytecode_.size(), rootsig.bytecode, rootsig.bytecode_length);
+      return;
+    }
+    auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                  .count();
+    PipelineStats::getInstance().recordAirconv(us);
+
+    SM50_COMPILED_BITCODE vs_bitcode_compiled;
+    SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
+    vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
+    if (cacheable)
+      StoreCachedShaderByDigest(vs_sha1_, args_digest, vs_data);
+
+    WMT::Error lib_err;
+    auto vs_lib = metal.newLibrary(vs_data, lib_err);
+    vs_func_ = vs_lib ? vs_lib.newFunction(func_name.c_str()) : WMT::Reference<WMT::Function>{};
+    if (vs_func_ && cacheable)
+      device_->StoreCachedFunction(vs_sha1_, args_digest, vs_func_);
+  }
+
+  void
+  CompilePixelStage() {
+    if (!has_ps_)
+      return;
+    auto pool = WMT::MakeAutoreleasePool();
+    auto metal = device_->GetMTLDevice();
+
+    SM50_SHADER_COMMON_DATA common{};
+    common.flags = {};
+    common.type = SM50_SHADER_COMMON;
+    common.metal_version = SM50_SHADER_METAL_310;
+    common.next = nullptr;
+
+    SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps{};
+    data_ps.dual_source_blending = dual_source_blending_;
+    data_ps.disable_depth_output = false;
+    data_ps.unorm_output_reg_mask = 0;
+    data_ps.sample_mask = sample_mask_;
+    data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
+    data_ps.next = &common;
+
+    std::memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
+    for (unsigned i = 0; i < num_rtvs_; i++) {
+      data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info_.colors[i].pixel_format);
+    }
+
+    SM50_SHADER_ROOT_SIGNATURE_DATA rootsig{};
+    rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
+    if (root_signature_) {
+      rootsig.bytecode_length = root_signature_->GetBlob(&rootsig.bytecode);
+    } else {
+      rootsig.bytecode = ps_bytecode_.data();
+      rootsig.bytecode_length = ps_bytecode_.size();
+    }
+    rootsig.next = &data_ps;
+
+    Sha1HashState args_hash;
+    bool cacheable = HashCompileArguments(args_hash, &rootsig, "ps");
+    Sha1Digest args_digest = cacheable ? args_hash.final() : Sha1Digest{};
+    std::string ps_name = cacheable ? MakeD3D12FunctionName("ps", ps_sha1_, args_digest)
+                                    : ("ps_main" + ps_sha1_.string().substr(0, 8));
+
+    bool have_refl = device_->TryGetCachedReflection(ps_sha1_, ref_ps);
+
+    if (cacheable && have_refl) {
+      if (auto cached_fn = device_->LookupCachedFunction(ps_sha1_, args_digest)) {
+        ps_func_ = std::move(cached_fn);
+        return;
+      }
+    }
+
+    WMT::Reference<WMT::DispatchData> ps_data;
+    if (cacheable) {
+      ps_data = LoadCachedShaderByDigest(ps_sha1_, args_digest);
+    }
+
+    SM50Shader shader_ps;
+    auto ensureShaderInit = [&]() -> bool {
+      if (shader_ps)
+        return true;
+      D3D12_SHADER_BYTECODE bc{ps_bytecode_.data(), ps_bytecode_.size()};
+      if (FAILED(InitializeShader(bc, &shader_ps, &ref_ps)))
+        return false;
+      device_->StoreCachedReflection(ps_sha1_, ref_ps);
+      have_refl = true;
+      return true;
+    };
+
+    if (!have_refl && !ensureShaderInit())
+      return;
+
+    if (ps_data) {
+      WMT::Error err;
+      auto ps_lib = metal.newLibrary(ps_data, err);
+      ps_func_ = ps_lib ? ps_lib.newFunction(ps_name.c_str()) : WMT::Reference<WMT::Function>{};
+      if (ps_func_) {
+        if (cacheable)
+          device_->StoreCachedFunction(ps_sha1_, args_digest, ps_func_);
+        return;
+      }
+    }
+
+    if (!ensureShaderInit())
+      return;
+
+    DumpShader("ps", ps_bytecode_.data(), ps_bytecode_.size(), rootsig.bytecode, rootsig.bytecode_length);
+
+    SM50ShaderBitcode ps_bitcode;
+    SM50Error sm50_err;
+    auto t0 = std::chrono::steady_clock::now();
+    if (SM50Compile(
+            shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
+        )) {
+      ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
+      DumpFailedShader("ps", ps_bytecode_.data(), ps_bytecode_.size(), rootsig.bytecode, rootsig.bytecode_length);
+      return;
+    }
+    auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                  .count();
+    PipelineStats::getInstance().recordAirconv(us);
+
+    SM50_COMPILED_BITCODE ps_bitcode_compiled;
+    SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
+    ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
+    if (cacheable)
+      StoreCachedShaderByDigest(ps_sha1_, args_digest, ps_data);
+
+    WMT::Error lib_err;
+    auto ps_lib = metal.newLibrary(ps_data, lib_err);
+    ps_func_ = ps_lib ? ps_lib.newFunction(ps_name.c_str()) : WMT::Reference<WMT::Function>{};
+    if (ps_func_ && cacheable)
+      device_->StoreCachedFunction(ps_sha1_, args_digest, ps_func_);
+  }
+
+  D3D12PipelineWork *
+  RunPipelineWork() override {
+    if (!vs_task_.GetIsDone())
+      return &vs_task_;
+    if (has_ps_ && !ps_task_.GetIsDone())
+      return &ps_task_;
+
+    auto pool = WMT::MakeAutoreleasePool();
+    if (vs_func_ && (!has_ps_ || ps_func_)) {
+      info_.alpha_to_coverage_enabled = alpha_to_coverage_requested_ && !ref_ps.PixelShader.HasCoverageOutput;
+      info_.vertex_function = vs_func_.handle;
+      info_.fragment_function = ps_func_.handle;
+
+      WMT::Error err;
+      pso = device_->GetBinaryArchive().createRenderPipeline(device_->GetMTLDevice(), info_, err);
+      if (!pso) {
+        ERR("Failed to create PSO: ", err.description().getUTF8String());
+      }
+    }
+
+    // Release temporary compilation buffers once Metal PSO compilation completes.
+    vs_bytecode_.clear();
+    vs_bytecode_.shrink_to_fit();
+    ps_bytecode_.clear();
+    ps_bytecode_.shrink_to_fit();
+    ia_elements_.clear();
+    ia_elements_.shrink_to_fit();
+    root_signature_ = nullptr;
+    vs_func_ = {};
+    ps_func_ = {};
+
+    return this;
+  }
+
+  bool
+  GetIsDone() override {
+    return ready_.load(std::memory_order_acquire);
+  }
+
+  void
+  SetIsDone(bool state) override {
+    ready_.store(state, std::memory_order_release);
+    ready_.notify_all();
+    if (state && async_submitted_) {
+      ReleasePrivate();
+    }
+  }
+
+  bool
+  IsReady() const override {
+    return ready_.load(std::memory_order_acquire);
+  }
+
+  WMT::RenderPipelineState
+  TryGetPSO() override {
+    if (ready_.load(std::memory_order_acquire))
+      return pso;
+    return {};
+  }
+
+  WMT::RenderPipelineState
+  WaitAndGetPSO() override {
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = std::chrono::steady_clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+                    .count();
+      PipelineStats::getInstance().recordStall(us);
+    }
+    return pso;
+  }
+
   virtual HRESULT
   Initialize(const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc) {
     DebugPSHash = ShaderHash(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
@@ -481,205 +825,83 @@ public:
       return E_NOTIMPL;
     }
 
-    HRESULT hr;
-
-    SM50Shader shader_vs, shader_ps;
-    SM50Error sm50_err;
-    auto metal = device_->GetMTLDevice();
-    WMT::Reference<WMT::Error> err;
-    WMT::Reference<WMT::Function> vs_func, ps_func;
-
-    SM50_SHADER_COMMON_DATA common;
-    common.flags = {};
-    common.type = SM50_SHADER_COMMON;
-    common.metal_version = SM50_SHADER_METAL_310;
-    common.next = nullptr;
-
-    if (pDesc->VS.pShaderBytecode) {
-      if (FAILED(hr = InitializeShader(pDesc->VS, &shader_vs, &ref_vs)))
-        return hr;
-      SM50_SHADER_IA_INPUT_LAYOUT_DATA data_ia_layout;
-      data_ia_layout.type = SM50_SHADER_IA_INPUT_LAYOUT;
-      data_ia_layout.index_buffer_format = SM50_INDEX_BUFFER_FORMAT_NONE;
-      std::vector<SM50_IA_INPUT_ELEMENT> elements(pDesc->InputLayout.NumElements);
-      if (FAILED(
-              hr = ExtractMTLInputLayoutElements(
-                  device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
-                  pDesc->InputLayout.NumElements, elements.data(), &data_ia_layout.num_elements
-              )
-          ))
-        return hr;
-      elements.resize(data_ia_layout.num_elements);
-      data_ia_layout.elements = elements.data();
-      slot_mask = 0;
-      for (auto &element : elements) {
-        slot_mask |= (1 << element.slot);
-      }
-      data_ia_layout.slot_mask = slot_mask;
-      data_ia_layout.next = &common;
-
-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
-      if (pDesc->pRootSignature) {
-        rootsig.bytecode_length =
-            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-      } else {
-        rootsig.bytecode = pDesc->VS.pShaderBytecode;
-        rootsig.bytecode_length = pDesc->VS.BytecodeLength;
-      }
-      rootsig.next = &data_ia_layout;
-
-      SM50ShaderBitcode vs_bitcode;
-      auto vs_data = LoadCachedShader(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, &rootsig, "vs_main");
-      if (!vs_data) {
-        DumpShader(
-            "vs", pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-        );
-        if (SM50Compile(
-                shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
-            )) {
-          ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
-          DumpFailedShader(
-              "vs", pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-          );
-          return E_FAIL;
-        }
-        SM50_COMPILED_BITCODE vs_bitcode_compiled;
-        SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
-        vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
-        StoreCachedShader(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, &rootsig, "vs_main", vs_data);
-      }
-      auto vs_lib = vs_data ? metal.newLibrary(vs_data, err) : WMT::Reference<WMT::Library>{};
-      vs_func = vs_lib ? vs_lib.newFunction("vs_main") : WMT::Reference<WMT::Function>{};
-      if (!vs_func) {
-        DumpShader(
-            "vs", pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-        );
-        if (SM50Compile(
-                shader_vs, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, "vs_main", &vs_bitcode, &sm50_err
-            )) {
-          ERR("Failed to compile vs shader: ", SM50GetErrorMessageString(sm50_err));
-          DumpFailedShader(
-              "vs", pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-          );
-          return E_FAIL;
-        }
-        SM50_COMPILED_BITCODE vs_bitcode_compiled;
-        SM50GetCompiledBitcode(vs_bitcode, &vs_bitcode_compiled);
-        vs_data = WMT::MakeDispatchData(vs_bitcode_compiled.Data, vs_bitcode_compiled.Size);
-        StoreCachedShader(pDesc->VS.pShaderBytecode, pDesc->VS.BytecodeLength, &rootsig, "vs_main", vs_data);
-        vs_lib = metal.newLibrary(vs_data, err);
-        vs_func = vs_lib ? vs_lib.newFunction("vs_main") : WMT::Reference<WMT::Function>{};
-        if (!vs_func)
-          return E_FAIL;
-      }
-    } else {
+    if (!pDesc->VS.pShaderBytecode || pDesc->VS.BytecodeLength == 0) {
       ERR("no vertex shader");
       return E_INVALIDARG;
     }
 
-    WMTRenderPipelineInfo info;
-    WMT::InitializeRenderPipelineInfo(info);
+    HRESULT hr;
 
-    bool dual_source_blending = false;
+    // Validate input layout and compute slot_mask synchronously (lightweight ISGN parse).
+    ia_elements_.resize(pDesc->InputLayout.NumElements);
+    uint32_t num_ia_elements = 0;
+    if (FAILED(
+            hr = ExtractMTLInputLayoutElements(
+                device_, pDesc->VS.pShaderBytecode, pDesc->InputLayout.pInputElementDescs,
+                pDesc->InputLayout.NumElements, ia_elements_.data(), &num_ia_elements
+            )
+        ))
+      return hr;
+    ia_elements_.resize(num_ia_elements);
+    slot_mask = 0;
+    for (auto &element : ia_elements_) {
+      slot_mask |= (1u << element.slot);
+    }
 
-    if (FAILED(hr = InitializePSO(pDesc, info, dual_source_blending)))
+    WMT::InitializeRenderPipelineInfo(info_);
+    dual_source_blending_ = false;
+    if (FAILED(hr = InitializePSO(pDesc, info_, dual_source_blending_)))
       return hr;
 
-    if (pDesc->PS.pShaderBytecode) {
-      auto sha1 = Sha1HashState::compute(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength);
+    alpha_to_coverage_requested_ = pDesc->BlendState.AlphaToCoverageEnable != FALSE;
+    sample_mask_ = pDesc->SampleMask;
+    num_rtvs_ = pDesc->NumRenderTargets;
 
-      std::string ps_name = "ps_main" + sha1.string().substr(0, 8);
-
-      if (FAILED(hr = InitializeShader(pDesc->PS, &shader_ps, &ref_ps)))
-        return hr;
-      SM50_SHADER_PSO_PIXEL_SHADER_DATA data_ps;
-      data_ps.dual_source_blending = dual_source_blending;
-      data_ps.disable_depth_output = false;
-      data_ps.unorm_output_reg_mask = 0;
-      data_ps.sample_mask = pDesc->SampleMask;
-      data_ps.type = SM50_SHADER_PSO_PIXEL_SHADER;
-      data_ps.next = &common;
-
-      memset(data_ps.pixel_formats, 0, sizeof(data_ps.pixel_formats));
-      for (unsigned i = 0; i < pDesc->NumRenderTargets; i++) {
-        data_ps.pixel_formats[i] = ORIGINAL_FORMAT(info.colors[i].pixel_format);
-      }
-
-      SM50_SHADER_ROOT_SIGNATURE_DATA rootsig;
-      rootsig.type = SM50_SHADER_ROOT_SIGNATURE;
-      if (pDesc->pRootSignature) {
-        rootsig.bytecode_length =
-            static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature)->GetBlob(&rootsig.bytecode);
-      } else {
-        rootsig.bytecode = pDesc->PS.pShaderBytecode;
-        rootsig.bytecode_length = pDesc->PS.BytecodeLength;
-      }
-      rootsig.next = &data_ps;
-
-      SM50ShaderBitcode ps_bitcode;
-      auto ps_data = LoadCachedShader(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, &rootsig, ps_name.c_str());
-      if (!ps_data) {
-        DumpShader(
-            "ps", pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-        );
-        if (SM50Compile(
-                shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
-            )) {
-          ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
-          DumpFailedShader(
-              "ps", pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-          );
-          return E_FAIL;
-        }
-        SM50_COMPILED_BITCODE ps_bitcode_compiled;
-        SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
-        ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
-        StoreCachedShader(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, &rootsig, ps_name.c_str(), ps_data);
-      }
-      auto ps_lib = ps_data ? metal.newLibrary(ps_data, err) : WMT::Reference<WMT::Library>{};
-      ps_func = ps_lib ? ps_lib.newFunction(ps_name.c_str()) : WMT::Reference<WMT::Function>{};
-      if (!ps_func) {
-        DumpShader(
-            "ps", pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-        );
-        if (SM50Compile(
-                shader_ps, (SM50_SHADER_COMPILATION_ARGUMENT_DATA *)&rootsig, ps_name.c_str(), &ps_bitcode, &sm50_err
-            )) {
-          ERR("Failed to compile ps shader: ", SM50GetErrorMessageString(sm50_err));
-          DumpFailedShader(
-              "ps", pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, rootsig.bytecode, rootsig.bytecode_length
-          );
-          return E_FAIL;
-        }
-        SM50_COMPILED_BITCODE ps_bitcode_compiled;
-        SM50GetCompiledBitcode(ps_bitcode, &ps_bitcode_compiled);
-        ps_data = WMT::MakeDispatchData(ps_bitcode_compiled.Data, ps_bitcode_compiled.Size);
-        StoreCachedShader(pDesc->PS.pShaderBytecode, pDesc->PS.BytecodeLength, &rootsig, ps_name.c_str(), ps_data);
-        ps_lib = metal.newLibrary(ps_data, err);
-        ps_func = ps_lib ? ps_lib.newFunction(ps_name.c_str()) : WMT::Reference<WMT::Function>{};
-        if (!ps_func)
-          return E_FAIL;
-      }
-    }
-
-    // PSO
-    {
-      info.vertex_function = vs_func.handle;
-      info.fragment_function = ps_func.handle;
-
-      pso = metal.newRenderPipelineState(info, err);
-
-      if (!pso) {
-        ERR("Failed to create PSO: ", err.description().getUTF8String());
-        return E_FAIL;
-      }
-    }
-
-    // DSSO
+    // DSSO (cached) and rasterizer state.
     InitializeDSSO(pDesc);
-
     InitializeRasterizerState(pDesc);
+
+    vs_bytecode_.assign(
+        static_cast<const uint8_t *>(pDesc->VS.pShaderBytecode),
+        static_cast<const uint8_t *>(pDesc->VS.pShaderBytecode) + pDesc->VS.BytecodeLength
+    );
+    vs_sha1_ = Sha1HashState::compute(vs_bytecode_.data(), vs_bytecode_.size());
+
+    if (pDesc->PS.pShaderBytecode && pDesc->PS.BytecodeLength > 0) {
+      has_ps_ = true;
+      ps_bytecode_.assign(
+          static_cast<const uint8_t *>(pDesc->PS.pShaderBytecode),
+          static_cast<const uint8_t *>(pDesc->PS.pShaderBytecode) + pDesc->PS.BytecodeLength
+      );
+      ps_sha1_ = Sha1HashState::compute(ps_bytecode_.data(), ps_bytecode_.size());
+    }
+
+    if (pDesc->pRootSignature) {
+      root_signature_ = static_cast<MTLD3D12RootSignature *>(pDesc->pRootSignature);
+    }
+
+    static const bool sync_pso = env::getEnvVar("DXMT_SYNC_PSO") == "1";
+    if (sync_pso) {
+      CompileVertexStage();
+      vs_task_.SetIsDone(true);
+      if (has_ps_) {
+        CompilePixelStage();
+        ps_task_.SetIsDone(true);
+      }
+      RunPipelineWork();
+      ready_.store(true, std::memory_order_release);
+      return pso ? S_OK : E_FAIL;
+    }
+
+    async_submitted_ = true;
+    AddRefPrivate();
+    device_->SubmitPipelineWork(&vs_task_);
+    if (has_ps_) {
+      device_->SubmitPipelineWork(&ps_task_);
+    } else {
+      ps_task_.SetIsDone(true);
+    }
+    device_->SubmitPipelineWork(this);
 
     return S_OK;
   }
@@ -707,8 +929,25 @@ public:
 
   virtual HRESULT STDMETHODCALLTYPE
   GetCachedBlob(ID3DBlob **blob) {
-    IMPLEMENT_ME
-    return E_NOTIMPL;
+    if (!blob)
+      return E_POINTER;
+    struct GraphicsCachedBlob {
+      uint32_t magic;
+      uint32_t version;
+      Sha1Digest vs;
+      Sha1Digest ps;
+    };
+    ID3D10Blob *out = nullptr;
+    HRESULT hr = CreateBlobFromMalloc(sizeof(GraphicsCachedBlob), &out);
+    if (FAILED(hr))
+      return hr;
+    auto *payload = static_cast<GraphicsCachedBlob *>(out->GetBufferPointer());
+    payload->magic = 0x474D4750u; // 'GMGP'
+    payload->version = 1u;
+    payload->vs = vs_sha1_;
+    payload->ps = ps_sha1_;
+    *blob = out;
+    return S_OK;
   }
 
   virtual WMT::DepthStencilState

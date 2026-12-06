@@ -23,6 +23,21 @@
 
 namespace dxmt {
 
+class MTLD3D12GraphicsPipelineState;
+class MTLD3D12ComputePipelineState;
+
+struct RenderPSOFixup {
+  RenderPSOFixup *next = nullptr;
+  wmtcmd_render_setpso *cmd = nullptr;
+  MTLD3D12GraphicsPipelineState *pso = nullptr;
+};
+
+struct ComputePSOFixup {
+  ComputePSOFixup *next = nullptr;
+  wmtcmd_compute_setpso *cmd = nullptr;
+  MTLD3D12ComputePipelineState *pso = nullptr;
+};
+
 enum class EncoderType {
   Null,
   Clear,
@@ -99,6 +114,7 @@ struct RenderEncoderData : EncoderData {
   uint32_t render_target_width;
   wmtcmd_render_nop cmd_head;
   wmtcmd_base *cmd_tail;
+  RenderPSOFixup *pso_fixups = nullptr;
   uint8_t dsv_planar_flags;
   uint8_t dsv_readonly_flags;
   uint8_t render_target_count;
@@ -115,6 +131,7 @@ struct BlitEncoderData : EncoderData {
 struct ComputeEncoderData : EncoderData {
   wmtcmd_compute_nop cmd_head;
   wmtcmd_base *cmd_tail;
+  ComputePSOFixup *pso_fixups = nullptr;
 };
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;

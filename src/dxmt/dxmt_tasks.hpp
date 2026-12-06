@@ -1,9 +1,12 @@
 #pragma once
 
 #include "thread.hpp"
+#include "util_env.hpp"
 #include "util_win32_compat.h"
+#include <algorithm>
 #include <atomic>
 #include <queue>
+#include <string>
 #include <unordered_map>
 
 namespace dxmt {
@@ -17,6 +20,7 @@ template <typename Task> struct task_trait {
 template <typename Task> class task_scheduler {
 public:
   void submit(Task task);
+  void submit_background(Task task);
 
   task_scheduler();
   ~task_scheduler();
@@ -33,6 +37,7 @@ private:
   dxmt::condition_variable worker_cond_;
   std::queue<Task> task_queue_;
   std::queue<Task> task_continuation_queue_;
+  std::queue<Task> background_queue_;
 
   dxmt::mutex deps_mutex_;
   std::unordered_multimap<Task, Task> task_continuation_;
@@ -43,12 +48,24 @@ private:
   std::atomic_uint64_t running = 0;
   uint64_t threads;
   uint64_t max_threads;
+  uint64_t max_bg_threads;
 };
 
 template <typename Task> task_scheduler<Task>::task_scheduler() {
-  max_threads = dxmt::thread::hardware_concurrency() * 2;
+  uint64_t hw = dxmt::thread::hardware_concurrency();
+  uint64_t default_max = std::clamp<uint64_t>(hw > 2 ? (hw - 2) : 2u, 2u, 8u);
+  if (auto env_threads = env::getEnvVar("DXMT_COMPILER_THREADS"); !env_threads.empty()) {
+    try {
+      uint64_t parsed = std::stoull(env_threads);
+      if (parsed >= 1 && parsed <= 32)
+        default_max = parsed;
+    } catch (...) {
+    }
+  }
+  max_threads = default_max;
+  max_bg_threads = std::max<uint64_t>(2u, max_threads / 2);
   workers_.reserve(max_threads);
-  threads = 2;
+  threads = std::min<uint64_t>(2u, max_threads);
 
   for (unsigned i = 0; i < threads; i++) {
     workers_.emplace_back([this]() { worker_func(); });
@@ -72,15 +89,17 @@ void
 task_scheduler<Task>::worker_func() {
   struct task_trait<Task> task_trait;
   std::vector<Task> continuation_buffer;
-  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+  env::setThreadName("dxmt-pso-worker");
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
   while (!destroyed.load()) {
     Task task;
     {
       std::unique_lock<dxmt::mutex> lock(worker_mutex_);
 
-      if (task_queue_.empty() && task_continuation_queue_.empty()) {
+      if (task_queue_.empty() && task_continuation_queue_.empty() && background_queue_.empty()) {
         worker_cond_.wait(lock, [this]() {
-          return task_queue_.size() || task_continuation_queue_.size() || destroyed.load();
+          return !task_queue_.empty() || !task_continuation_queue_.empty() || !background_queue_.empty() ||
+                 destroyed.load();
         });
       }
 
@@ -90,6 +109,9 @@ task_scheduler<Task>::worker_func() {
       } else if (!task_queue_.empty()) {
         task = task_queue_.front();
         task_queue_.pop();
+      } else if (!background_queue_.empty()) {
+        task = background_queue_.front();
+        background_queue_.pop();
       } else {
         break;
       }
@@ -109,8 +131,8 @@ task_scheduler<Task>::worker_func() {
         }
         {
           std::unique_lock<dxmt::mutex> lock(worker_mutex_);
-          for (auto &task : continuation_buffer) {
-            task_continuation_queue_.push(task);
+          for (auto &next_task : continuation_buffer) {
+            task_continuation_queue_.push(next_task);
           }
         }
         worker_cond_.notify_all();
@@ -127,7 +149,7 @@ task_scheduler<Task>::worker_func() {
     }
     running.fetch_sub(1, std::memory_order_relaxed);
   }
-};
+}
 
 template <typename Task>
 void
@@ -136,6 +158,20 @@ task_scheduler<Task>::submit(Task task) {
   task_queue_.push(task);
 
   if (running.load(std::memory_order_relaxed) == threads && threads < max_threads) {
+    workers_.emplace_back([this]() { worker_func(); });
+    threads++;
+  }
+
+  worker_cond_.notify_one();
+}
+
+template <typename Task>
+void
+task_scheduler<Task>::submit_background(Task task) {
+  std::unique_lock<dxmt::mutex> lock(worker_mutex_);
+  background_queue_.push(task);
+
+  if (running.load(std::memory_order_relaxed) == threads && threads < max_bg_threads) {
     workers_.emplace_back([this]() { worker_func(); });
     threads++;
   }
