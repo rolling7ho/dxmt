@@ -1,8 +1,10 @@
 
 #include <algorithm>
+#include <cstdlib>
 #include "Metal.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#include "util_env.hpp"
 #include "util_likely.hpp"
 
 
@@ -32,6 +34,15 @@ Presenter::Presenter(WMT::Device device, WMT::MetalLayer layer, InternalCommandL
   texture_info.sample_count = 1;
   texture_info.array_length = 1;
   gamma_lut_texture_ = device.newTexture(texture_info);
+
+  auto sharpness_env = env::getEnvVar("DXMT_METALFX_SHARPNESS");
+  if (!sharpness_env.empty()) {
+    char *end = nullptr;
+    float val = std::strtof(sharpness_env.c_str(), &end);
+    if (end != sharpness_env.c_str()) {
+      sharpness_ = std::clamp(val, 0.0f, 1.0f);
+    }
+  }
 }
 
 bool
@@ -131,6 +142,7 @@ Presenter::synchronizeLayerProperties() {
   metadata.edr_scale = 1.0;
   metadata.max_content_luminance = 10000;
   metadata.max_display_luminance = display_edr_value_.maximum_potential_edr_color_component_value * 100;
+  metadata.sharpness = sharpness_;
 
   if (is_hdr) {
     metadata.edr_scale = display_edr_value_.maximum_edr_color_component_value /
@@ -186,13 +198,35 @@ Presenter::encodeCommands(
 }
 
 void
+Presenter::fillPresentBatchItem(
+    WMTPassBatchItem &item, WMT::Texture backbuffer, const DXMTPresentMetadata *metadata_ptr, double present_after,
+    uint64_t backbuffer_width, uint64_t backbuffer_height
+) {
+  double width = layer_props_.drawable_width;
+  double height = layer_props_.drawable_height;
+  uint64_t bb_w = backbuffer_width ? backbuffer_width : backbuffer.width();
+  uint64_t bb_h = backbuffer_height ? backbuffer_height : backbuffer.height();
+  item.type = WMTPassBatchTypePresent;
+  item.label_id = WMTPassLabelPresent;
+  item.u.present.layer = layer_;
+  item.u.present.backbuffer = backbuffer;
+  item.u.present.gamma_lut = gamma_lut_texture_;
+  item.u.present.pso = (bb_w == (uint64_t)width && bb_h == (uint64_t)height) ? present_blit_ : present_scale_;
+  item.u.present.metadata.set(metadata_ptr);
+  item.u.present.metadata_size = sizeof(DXMTPresentMetadata);
+  item.u.present.drawable_width = width;
+  item.u.present.drawable_height = height;
+  item.u.present.present_after = present_after;
+}
+
+void
 Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable) {
   auto pool = WMT::MakeAutoreleasePool();
 
   auto library = lib_.getLibrary();
 
   uint32_t true_data = true, false_data = false;
-  WMTFunctionConstant constants[6];
+  WMTFunctionConstant constants[7];
   constants[0].data.set(&true_data);
   constants[0].type = WMTDataTypeBool;
   constants[0].index = kPresentFCIndex_BackbufferSizeMatched;
@@ -211,6 +245,9 @@ Presenter::buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_
   constants[5].data.set(gamma_enable ? &true_data : &false_data);
   constants[5].type  = WMTDataTypeBool;
   constants[5].index = kPresentFCIndex_GammaEnabled;
+  constants[6].data.set(sharpness_ > 0.0f ? &true_data : &false_data);
+  constants[6].type  = WMTDataTypeBool;
+  constants[6].index = kPresentFCIndex_SharpenEnabled;
 
   WMT::Reference<WMT::Error> error;
   auto vs_present_quad = library.newFunction("vs_present_quad");

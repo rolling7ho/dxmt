@@ -442,6 +442,44 @@ struct unixcall_dispatchdata_copybytes {
   uint64_t ret_size;
 };
 
+struct unixcall_nsobject_releasebatch {
+  struct WMTConstMemoryPointer objs;
+  uint64_t count;
+};
+
+struct unixcall_mtlbuffer_updatecontents_strided {
+  obj_handle_t buffer;
+  uint64_t dst_offset;
+  struct WMTConstMemoryPointer src;
+  uint64_t row_bytes;
+  uint64_t dst_row_pitch;
+  uint64_t src_row_pitch;
+  uint64_t rows;
+  uint64_t dst_slice_pitch;
+  uint64_t src_slice_pitch;
+  uint64_t slices;
+};
+
+struct unixcall_mtlresidencyset_applybatch {
+  obj_handle_t set;
+  struct WMTConstMemoryPointer adds;
+  uint64_t add_count;
+  struct WMTConstMemoryPointer removes;
+  uint64_t remove_count;
+  uint32_t commit;
+  uint32_t release_removed;
+};
+
+struct unixcall_mtlcommandbuffer_encodepasses {
+  obj_handle_t queue;
+  obj_handle_t cmdbuf;
+  struct WMTConstMemoryPointer items;
+  uint64_t count;
+  uint32_t commit;
+  uint32_t pad;
+  obj_handle_t ret_cmdbuf;
+};
+
 #pragma pack(pop)
 
 #endif

@@ -306,6 +306,18 @@ public:
     ptr.set(data);
     MTLBuffer_updateContents(handle, offset, ptr, length);
   }
+
+  void
+  updateContentsStrided(
+      uint64_t dst_offset, const void *src, uint64_t row_bytes, uint64_t dst_row_pitch, uint64_t src_row_pitch,
+      uint64_t rows, uint64_t dst_slice_pitch, uint64_t src_slice_pitch, uint64_t slices
+  ) {
+    WMTConstMemoryPointer ptr;
+    ptr.set(src);
+    MTLBuffer_updateContentsStrided(
+        handle, dst_offset, ptr, row_bytes, dst_row_pitch, src_row_pitch, rows, dst_slice_pitch, src_slice_pitch, slices
+    );
+  }
 };
 
 class Heap : public Allocation {
@@ -639,6 +651,14 @@ public:
   commit() {
     MTLResidencySet_commit(handle);
   }
+
+  void
+  applyBatch(
+      const obj_handle_t *adds, uint64_t add_count, const obj_handle_t *removes, uint64_t remove_count, bool do_commit,
+      bool release_removed
+  ) {
+    MTLResidencySet_applyBatch(handle, adds, add_count, removes, remove_count, do_commit, release_removed);
+  }
 };
 
 class CommandBuffer : public Object {
@@ -725,6 +745,11 @@ public:
   ) {
     MTLCommandBuffer_encodeTemporalScale(handle, scaler, color, output, depth, motion, exposure, fence, &props);
   }
+
+  void
+  encodePasses(const WMTPassBatchItem *items, uint64_t count, bool do_commit = false) {
+    MTLCommandBuffer_encodePasses(NULL_OBJECT_HANDLE, handle, items, count, do_commit);
+  }
 };
 
 class CommandQueue : public Object {
@@ -732,6 +757,11 @@ public:
   CommandBuffer
   commandBuffer() {
     return CommandBuffer{MTLCommandQueue_commandBuffer(handle)};
+  }
+
+  Reference<CommandBuffer>
+  encodePasses(const WMTPassBatchItem *items, uint64_t count, bool do_commit) {
+    return Reference<CommandBuffer>(MTLCommandBuffer_encodePasses(handle, NULL_OBJECT_HANDLE, items, count, do_commit));
   }
 
   void

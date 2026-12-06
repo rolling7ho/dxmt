@@ -18,6 +18,7 @@
 
 #include "util_env.hpp"
 #include "d3d12_command_allocator.hpp"
+#include "d3d12_interfaces.hpp"
 #include "com/com_pointer.hpp"
 #include "dxmt_format.hpp"
 
@@ -116,9 +117,14 @@ void FoldClears(EncoderData *entry) {
 namespace dxmt {
 namespace {
 // DXMT_DRAWSTATS=1: every 10 seconds, logs draws per pixel shader and draw kind.
-void RecordDrawStat(uint64_t ps, std::string kind, uint64_t draws, uint64_t instances) {
+inline bool
+DrawStatsEnabled() {
   static const bool enabled = env::getEnvVar("DXMT_DRAWSTATS") == "1";
-  if (!enabled)
+  return enabled;
+}
+
+void RecordDrawStat(uint64_t ps, const std::string &kind, uint64_t draws, uint64_t instances) {
+  if (!DrawStatsEnabled())
     return;
   static std::mutex mutex;
   static std::map<std::tuple<uint64_t, std::string>, std::pair<uint64_t, uint64_t>> stats;
@@ -273,6 +279,58 @@ class MTLD3D12GraphicsCommandListImpl : public MTLD3D12DeviceChild<MTLD3D12Graph
   FLOAT blend_factor_[4];
   UINT8 stencil_ref_;
 
+  static WMTPixelFormat
+  GetCorrectMotionVectorFormat(WMTPixelFormat format) {
+    switch (format) {
+    case WMTPixelFormatRG16Sint:
+    case WMTPixelFormatRG16Snorm:
+    case WMTPixelFormatRG16Uint:
+    case WMTPixelFormatRG16Unorm:
+    case WMTPixelFormatRG16Float:
+      return WMTPixelFormatRG16Float;
+    case WMTPixelFormatRG32Uint:
+    case WMTPixelFormatRG32Float:
+    case WMTPixelFormatRG32Sint:
+      return WMTPixelFormatRG32Float;
+    case WMTPixelFormatRGBA16Sint:
+    case WMTPixelFormatRGBA16Snorm:
+    case WMTPixelFormatRGBA16Uint:
+    case WMTPixelFormatRGBA16Unorm:
+    case WMTPixelFormatRGBA16Float:
+      return WMTPixelFormatRGBA16Float;
+    default:
+      return WMTPixelFormatInvalid;
+    }
+  }
+
+  class CommandListExtImpl final : public IMTLD3D12CommandListExt {
+    MTLD3D12GraphicsCommandListImpl *parent_;
+
+  public:
+    CommandListExtImpl(MTLD3D12GraphicsCommandListImpl *parent) : parent_(parent) {}
+
+    HRESULT STDMETHODCALLTYPE
+    QueryInterface(REFIID riid, void **ppvObject) override {
+      return parent_->QueryInterface(riid, ppvObject);
+    }
+
+    ULONG STDMETHODCALLTYPE
+    AddRef() override {
+      return parent_->AddRef();
+    }
+
+    ULONG STDMETHODCALLTYPE
+    Release() override {
+      return parent_->Release();
+    }
+
+    void STDMETHODCALLTYPE
+    TemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc) override {
+      parent_->EncodeTemporalUpscale(pDesc);
+    }
+  };
+  CommandListExtImpl cmdlist_ext_{this};
+
 public:
   MTLD3D12GraphicsCommandListImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<MTLD3D12GraphicsCommandList>(pDevice) {}
 
@@ -350,6 +408,12 @@ public:
         riid == __uuidof(ID3D12CommandList) || riid == __uuidof(ID3D12GraphicsCommandList) ||
         riid == __uuidof(ID3D12GraphicsCommandList1) || riid == __uuidof(ID3D12GraphicsCommandList2)) {
       *ppvObject = ref(this);
+      return S_OK;
+    }
+
+    if (riid == __uuidof(IMTLD3D12CommandListExt)) {
+      AddRef();
+      *ppvObject = &cmdlist_ext_;
       return S_OK;
     }
 
@@ -515,6 +579,20 @@ public:
         render->default_raster_sample_count = std::max(1u, pso_graphics_->forced_sample_count);
       }
 
+      // Bind allocator GPU heap once per render pass so subsequent draws only update buffer offsets.
+      auto bind_gpu_heap_render = [&](WMTRenderCommandType cmd_type, uint8_t index) {
+        auto &cmd = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
+        cmd.type = cmd_type;
+        cmd.buffer = allocator_->gpu_heap_buffer_;
+        cmd.offset = 0;
+        cmd.index = index;
+      };
+      bind_gpu_heap_render(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+      bind_gpu_heap_render(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      bind_gpu_heap_render(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      bind_gpu_heap_render(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+      bind_gpu_heap_render(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_STATIC_SAMPLERS);
+
       dirty_state_.set(DirtyState::VertexBuffer, DirtyState::GraphicsRootArguments, DirtyState::GraphicsRootSignature);
       dirty_state_.set(DirtyState::Viewport, DirtyState::ScissorRect);
       dirty_state_.set(DirtyState::BlendFactor, DirtyState::StencilRef);
@@ -549,9 +627,8 @@ public:
     if (dirty_state_.test(DirtyState::VertexBuffer)) {
       auto [Offset, Stride] = PopulateVertexBufferTable(1);
       if (Stride) {
-        auto &cmd_vsvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        cmd_vsvb.type = WMTRenderCommandSetVertexBuffer;
-        cmd_vsvb.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_vsvb = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        cmd_vsvb.type = WMTRenderCommandSetVertexBufferOffset;
         cmd_vsvb.offset = Offset;
         cmd_vsvb.index = SM50_BINDING_INDEX_VERTEX_BUFFER;
       }
@@ -561,14 +638,12 @@ public:
     if (dirty_state_.test(DirtyState::GraphicsRootArguments) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
         auto Offset = EncodeRootArgument(rootsig_graphics_.ptr(), rootarg_graphics_staging_);
-        auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        cmd_vsargbuf.type = WMTRenderCommandSetVertexBuffer;
-        cmd_vsargbuf.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        cmd_vsargbuf.type = WMTRenderCommandSetVertexBufferOffset;
         cmd_vsargbuf.offset = Offset;
         cmd_vsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
-        auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
-        cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        cmd_fsargbuf.type = WMTRenderCommandSetFragmentBufferOffset;
         cmd_fsargbuf.offset = Offset;
         cmd_fsargbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       }
@@ -578,14 +653,12 @@ public:
     if (dirty_state_.test(DirtyState::GraphicsRootSignature) && !SkipResourceBinding) {
       if (rootsig_graphics_) {
         auto Offset = EncodeStaticSamplers(rootsig_graphics_.ptr());
-        auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        cmd_vsargbuf.type = WMTRenderCommandSetVertexBuffer;
-        cmd_vsargbuf.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_vsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        cmd_vsargbuf.type = WMTRenderCommandSetVertexBufferOffset;
         cmd_vsargbuf.offset = Offset;
         cmd_vsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
-        auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbuffer>();
-        cmd_fsargbuf.type = WMTRenderCommandSetFragmentBuffer;
-        cmd_fsargbuf.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_fsargbuf = allocator_->EncodeRenderCommand<wmtcmd_render_setbufferoffset>();
+        cmd_fsargbuf.type = WMTRenderCommandSetFragmentBufferOffset;
         cmd_fsargbuf.offset = Offset;
         cmd_fsargbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       }
@@ -657,7 +730,8 @@ public:
     if (status == DrawCallStatus::Invalid)
       return;
 
-    RecordDrawStat(pso_graphics_->DebugPSHash, "draw", 1, InstanceCount);
+    if (unlikely(DrawStatsEnabled()))
+      RecordDrawStat(pso_graphics_->DebugPSHash, "draw", 1, InstanceCount);
     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw>();
     cmd_draw.type = WMTRenderCommandDraw;
     cmd_draw.primitive_type = primitive_type;
@@ -679,7 +753,8 @@ public:
     DrawCallStatus status = PreDraw();
     if (status == DrawCallStatus::Invalid)
       return;
-    RecordDrawStat(pso_graphics_->DebugPSHash, "indexed", 1, InstanceCount);
+    if (unlikely(DrawStatsEnabled()))
+      RecordDrawStat(pso_graphics_->DebugPSHash, "indexed", 1, InstanceCount);
     auto &cmd_draw = allocator_->EncodeRenderCommand<wmtcmd_render_draw_indexed>();
     cmd_draw.type = WMTRenderCommandDrawIndexed;
     cmd_draw.primitive_type = primitive_type;
@@ -727,6 +802,15 @@ public:
       compute->cmd_head.type = WMTComputeCommandNop;
       compute->cmd_head.next.set(0);
       compute->cmd_tail = (wmtcmd_base *)&compute->cmd_head;
+      auto bind_gpu_heap_compute = [&](uint8_t index) {
+        auto &cmd = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
+        cmd.type = WMTComputeCommandSetBuffer;
+        cmd.buffer = allocator_->gpu_heap_buffer_;
+        cmd.offset = 0;
+        cmd.index = index;
+      };
+      bind_gpu_heap_compute(SM50_BINDING_INDEX_ROOT_ARGUMENTS);
+      bind_gpu_heap_compute(SM50_BINDING_INDEX_STATIC_SAMPLERS);
       dirty_state_.set(DirtyState::ComputeRootArguments, DirtyState::ComputeRootSignature);
       dirty_state_.set(DirtyState::ComputePipelineState);
     }
@@ -742,9 +826,8 @@ public:
     if (dirty_state_.test(DirtyState::ComputeRootArguments) && !SkipResourceBinding) {
       if (rootsig_compute_) {
         auto Offset = EncodeRootArgument(rootsig_compute_.ptr(), rootarg_compute_staging_);
-        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd_argbuf.type = WMTComputeCommandSetBuffer;
-        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbufferoffset>();
+        cmd_argbuf.type = WMTComputeCommandSetBufferOffset;
         cmd_argbuf.offset = Offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_ROOT_ARGUMENTS;
       }
@@ -754,9 +837,8 @@ public:
     if (dirty_state_.test(DirtyState::ComputeRootSignature) && !SkipResourceBinding) {
       if (rootsig_compute_) {
         auto Offset = EncodeStaticSamplers(rootsig_compute_.ptr());
-        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbuffer>();
-        cmd_argbuf.type = WMTComputeCommandSetBuffer;
-        cmd_argbuf.buffer = allocator_->gpu_heap_buffer_;
+        auto &cmd_argbuf = allocator_->EncodeComputeCommand<wmtcmd_compute_setbufferoffset>();
+        cmd_argbuf.type = WMTComputeCommandSetBufferOffset;
         cmd_argbuf.offset = Offset;
         cmd_argbuf.index = SM50_BINDING_INDEX_STATIC_SAMPLERS;
       }
@@ -1669,7 +1751,14 @@ public:
       IMPLEMENT_ME // TODO: (potential) emulated pipeline
     }
 
-    RecordDrawStat(pso_graphics_->DebugPSHash, "indirect-s" + std::to_string(sig->ByteStride) + (sig->UpdateVertexBuffers ? "-vb" : "") + (sig->UpdateIndexBuffer ? "-ib" : "") + (sig->UpdateRootArguments ? "-root" : ""), MaxCommandCount, 1);
+    if (unlikely(DrawStatsEnabled())) {
+      RecordDrawStat(
+          pso_graphics_->DebugPSHash,
+          "indirect-s" + std::to_string(sig->ByteStride) + (sig->UpdateVertexBuffers ? "-vb" : "") +
+              (sig->UpdateIndexBuffer ? "-ib" : "") + (sig->UpdateRootArguments ? "-root" : ""),
+          MaxCommandCount, 1
+      );
+    }
     auto cmd = allocator_->EncodeIndirectRenderCommand(sig, pso_graphics_.ptr(), MaxCommandCount);
     cmd->max_count_buffer = CountBufferAddress;
     cmd->argument_buffer = ArgBufferAddress;
@@ -1727,6 +1816,97 @@ public:
   void STDMETHODCALLTYPE
   SetViewInstanceMask(UINT Mask) {
     IMPLEMENT_ME
+  }
+
+  void
+  EncodeTemporalUpscale(const MTL_TEMPORAL_UPSCALE_D3D12_DESC *pDesc) {
+    if (!pDesc || !pDesc->Color || !pDesc->Output || !pDesc->Depth || !pDesc->MotionVector)
+      return;
+    auto *color_res = static_cast<MTLD3D12Resource *>(pDesc->Color);
+    auto *output_res = static_cast<MTLD3D12Resource *>(pDesc->Output);
+    auto *depth_res = static_cast<MTLD3D12Resource *>(pDesc->Depth);
+    auto *mv_res = static_cast<MTLD3D12Resource *>(pDesc->MotionVector);
+    if (!color_res->texture || !output_res->texture || !depth_res->texture || !mv_res->texture)
+      return;
+
+    Rc<Texture> input = color_res->texture;
+    Rc<Texture> output = output_res->texture;
+    Rc<Texture> depth = depth_res->texture;
+    Rc<Texture> motion_vector = mv_res->texture;
+    Rc<Texture> exposure;
+    Rc<Texture> reactive;
+    if (pDesc->ExposureTexture) {
+      auto *exp_res = static_cast<MTLD3D12Resource *>(pDesc->ExposureTexture);
+      if (exp_res->texture)
+        exposure = exp_res->texture;
+    }
+    if (pDesc->ReactiveMask) {
+      auto *reactive_res = static_cast<MTLD3D12Resource *>(pDesc->ReactiveMask);
+      if (reactive_res->texture)
+        reactive = reactive_res->texture;
+    }
+
+    WMTPixelFormat mv_format = GetCorrectMotionVectorFormat(motion_vector->pixelFormat());
+    if (mv_format == WMTPixelFormatInvalid) {
+      ERR("D3D12 TemporalUpscale: invalid motion vector format ", motion_vector->pixelFormat());
+      return;
+    }
+
+    WMTFXTemporalScalerInfo info{};
+    info.color_format = input->pixelFormat();
+    info.output_format = output->pixelFormat();
+    info.depth_format = depth->pixelFormat();
+    info.motion_format = mv_format;
+    info.input_width = input->width();
+    info.input_height = input->height();
+    info.output_width = output->width();
+    info.output_height = output->height();
+    info.auto_exposure = pDesc->AutoExposure != FALSE;
+    info.input_content_properties_enabled = true;
+    info.input_content_min_scale = 1.0f;
+    info.input_content_max_scale = 3.0f;
+    info.requires_synchronous_initialization = true;
+    info.reactive_mask_enabled = reactive != nullptr;
+    info.reactive_mask_format = reactive ? reactive->pixelFormat() : WMTPixelFormatInvalid;
+
+    Rc<TemporalScaler> scaler = device_->GetOrCreateTemporalScaler(info);
+    if (!scaler)
+      return;
+
+    auto mv_view_key = motion_vector->createView(
+        {.format = mv_format,
+         .type = WMTTextureType2D,
+         .firstMiplevel = 0,
+         .miplevelCount = 1,
+         .firstArraySlice = 0,
+         .arraySize = 1}
+    );
+
+    allocator_->InvalidateCurrentPass();
+    auto *enc = allocator_->AllocatePass<TemporalUpscaleEncoderData>();
+    enc->type = EncoderType::TemporalUpscale;
+    enc->scaler = std::move(scaler);
+    enc->input = input->view(input->fullView);
+    enc->output = output->view(output->fullView);
+    enc->depth = depth->view(depth->fullView);
+    enc->motion_vector = motion_vector->view(mv_view_key);
+    if (exposure)
+      enc->exposure = exposure->view(exposure->fullView);
+    if (reactive)
+      enc->reactive = reactive->view(reactive->fullView);
+
+    enc->props = {};
+    enc->props.input_content_width = pDesc->InputContentWidth ? pDesc->InputContentWidth : input->width();
+    enc->props.input_content_height = pDesc->InputContentHeight ? pDesc->InputContentHeight : input->height();
+    enc->props.reset = pDesc->InReset != FALSE;
+    enc->props.depth_reversed = pDesc->DepthReversed != FALSE;
+    enc->props.motion_vector_scale_x = pDesc->MotionVectorScaleX;
+    enc->props.motion_vector_scale_y = pDesc->MotionVectorScaleY;
+    enc->props.jitter_offset_x = pDesc->JitterOffsetX;
+    enc->props.jitter_offset_y = pDesc->JitterOffsetY;
+    enc->props.pre_exposure = pDesc->PreExposure;
+    enc->props.reactive_texture = enc->reactive ? enc->reactive.texture().handle : NULL_OBJECT_HANDLE;
+    allocator_->InvalidateCurrentPass();
   }
 
   void STDMETHODCALLTYPE

@@ -8,15 +8,66 @@
 #include <wineunixlib.h>
 #include "assert.h"
 #include "string.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+#define WMT_MAX_UNIXCALL_CODES 160
+
+static int g_unixcall_stats_enabled = -1;
+static unsigned long long g_unixcall_counts[WMT_MAX_UNIXCALL_CODES];
+static unsigned long long g_unixcall_total = 0;
+
+static void
+wmt_unixcall_stats_record(unsigned int code) {
+  int enabled = __atomic_load_n(&g_unixcall_stats_enabled, __ATOMIC_RELAXED);
+  if (__builtin_expect(enabled < 0, 0)) {
+    const char *env = getenv("DXMT_UNIXCALL_STATS");
+    enabled = (env && env[0] == '1' && env[1] == '\0') ? 1 : 0;
+    __atomic_store_n(&g_unixcall_stats_enabled, enabled, __ATOMIC_RELAXED);
+  }
+  if (__builtin_expect(enabled == 0, 1))
+    return;
+  if (code < WMT_MAX_UNIXCALL_CODES)
+    __atomic_fetch_add(&g_unixcall_counts[code], 1, __ATOMIC_RELAXED);
+  unsigned long long total = __atomic_fetch_add(&g_unixcall_total, 1, __ATOMIC_RELAXED) + 1;
+  if ((total % 100000ULL) == 0) {
+    unsigned long long snap[WMT_MAX_UNIXCALL_CODES];
+    for (unsigned int i = 0; i < WMT_MAX_UNIXCALL_CODES; i++) {
+      snap[i] = __atomic_exchange_n(&g_unixcall_counts[i], 0, __ATOMIC_RELAXED);
+    }
+    fprintf(stderr, "dxmt-unixcall-stats: total=%llu", total);
+    for (int top = 0; top < 12; top++) {
+      unsigned int best_idx = 0;
+      unsigned long long best_val = 0;
+      for (unsigned int i = 0; i < WMT_MAX_UNIXCALL_CODES; i++) {
+        if (snap[i] > best_val) {
+          best_val = snap[i];
+          best_idx = i;
+        }
+      }
+      if (best_val == 0)
+        break;
+      fprintf(stderr, " [%u]=%llu", best_idx, best_val);
+      snap[best_idx] = 0;
+    }
+    fprintf(stderr, "\n");
+    fflush(stderr);
+  }
+}
 
 #ifdef NDEBUG
-#define UNIX_CALL(code, params) WINE_UNIX_CALL(code, params)
+#define UNIX_CALL(code, params)                                                                                        \
+  do {                                                                                                                 \
+    wmt_unixcall_stats_record(code);                                                                                   \
+    WINE_UNIX_CALL(code, params);                                                                                      \
+  } while (0)
 #else
 #define UNIX_CALL(code, params)                                                                                        \
-  {                                                                                                                    \
+  do {                                                                                                                 \
+    wmt_unixcall_stats_record(code);                                                                                   \
     NTSTATUS status = WINE_UNIX_CALL(code, params);                                                                    \
     assert(!status && "unix call failed");                                                                             \
-  }
+  } while (0)
 #endif
 
 #define PtrToUInt64(v) ((uint64_t)(uintptr_t)(v))
@@ -1341,4 +1392,66 @@ DispatchData_copyBytes(obj_handle_t data, void *dst, uint64_t dst_size) {
   params.ret_size = 0;
   UNIX_CALL(146, &params);
   return params.ret_size;
+}
+
+WINEMETAL_API void
+NSObject_releaseBatch(const obj_handle_t *objs, uint64_t count) {
+  if (!objs || count == 0)
+    return;
+  struct unixcall_nsobject_releasebatch params;
+  WMT_MEMPTR_SET(params.objs, objs);
+  params.count = count;
+  UNIX_CALL(147, &params);
+}
+
+WINEMETAL_API void
+MTLBuffer_updateContentsStrided(
+    obj_handle_t buffer, uint64_t dst_offset, struct WMTConstMemoryPointer src, uint64_t row_bytes,
+    uint64_t dst_row_pitch, uint64_t src_row_pitch, uint64_t rows, uint64_t dst_slice_pitch, uint64_t src_slice_pitch,
+    uint64_t slices
+) {
+  struct unixcall_mtlbuffer_updatecontents_strided params;
+  params.buffer = buffer;
+  params.dst_offset = dst_offset;
+  params.src = src;
+  params.row_bytes = row_bytes;
+  params.dst_row_pitch = dst_row_pitch;
+  params.src_row_pitch = src_row_pitch;
+  params.rows = rows;
+  params.dst_slice_pitch = dst_slice_pitch;
+  params.src_slice_pitch = src_slice_pitch;
+  params.slices = slices;
+  UNIX_CALL(148, &params);
+}
+
+WINEMETAL_API void
+MTLResidencySet_applyBatch(
+    obj_handle_t residency_set, const obj_handle_t *adds, uint64_t add_count, const obj_handle_t *removes,
+    uint64_t remove_count, bool commit, bool release_removed
+) {
+  struct unixcall_mtlresidencyset_applybatch params;
+  params.set = residency_set;
+  WMT_MEMPTR_SET(params.adds, adds);
+  params.add_count = add_count;
+  WMT_MEMPTR_SET(params.removes, removes);
+  params.remove_count = remove_count;
+  params.commit = commit ? 1u : 0u;
+  params.release_removed = release_removed ? 1u : 0u;
+  UNIX_CALL(149, &params);
+}
+
+WINEMETAL_API obj_handle_t
+MTLCommandBuffer_encodePasses(
+    obj_handle_t queue, obj_handle_t cmdbuf, const struct WMTPassBatchItem *items, uint64_t count, bool commit
+) {
+  struct unixcall_mtlcommandbuffer_encodepasses params;
+  params.queue = queue;
+  params.cmdbuf = cmdbuf;
+  WMT_MEMPTR_SET(params.items, items);
+  params.count = count;
+  params.commit = commit ? 1u : 0u;
+  params.pad = 0;
+  params.ret_cmdbuf = 0;
+  UNIX_CALL(150, &params);
+  return params.ret_cmdbuf;
 }

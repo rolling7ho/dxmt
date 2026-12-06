@@ -420,26 +420,29 @@ _MTLCommandBuffer_computeCommandEncoder(void *obj) {
   return STATUS_SUCCESS;
 }
 
-static NTSTATUS
-_MTLCommandBuffer_renderCommandEncoder(void *obj) {
-  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
+static MTLRenderPassDescriptor *
+build_render_pass_descriptor(const struct WMTRenderPassInfo *info) {
   MTLRenderPassDescriptor *descriptor = [[MTLRenderPassDescriptor alloc] init];
   for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].clearColor = MTLClearColorMake(
+    if (!info->colors[i].texture)
+      continue;
+    MTLRenderPassColorAttachmentDescriptor *color = descriptor.colorAttachments[i];
+    color.clearColor = MTLClearColorMake(
         info->colors[i].clear_color.r, info->colors[i].clear_color.g, info->colors[i].clear_color.b,
         info->colors[i].clear_color.a
     );
-    descriptor.colorAttachments[i].level = info->colors[i].level;
-    descriptor.colorAttachments[i].slice = info->colors[i].slice;
-    descriptor.colorAttachments[i].depthPlane = info->colors[i].depth_plane;
-    descriptor.colorAttachments[i].texture = (id<MTLTexture>)info->colors[i].texture;
-    descriptor.colorAttachments[i].loadAction = (MTLLoadAction)info->colors[i].load_action;
-    descriptor.colorAttachments[i].storeAction = (MTLStoreAction)info->colors[i].store_action;
-    descriptor.colorAttachments[i].resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
-    descriptor.colorAttachments[i].resolveLevel = info->colors[i].resolve_level;
-    descriptor.colorAttachments[i].resolveSlice = info->colors[i].resolve_slice;
-    descriptor.colorAttachments[i].resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    color.level = info->colors[i].level;
+    color.slice = info->colors[i].slice;
+    color.depthPlane = info->colors[i].depth_plane;
+    color.texture = (id<MTLTexture>)info->colors[i].texture;
+    color.loadAction = (MTLLoadAction)info->colors[i].load_action;
+    color.storeAction = (MTLStoreAction)info->colors[i].store_action;
+    if (info->colors[i].resolve_texture) {
+      color.resolveTexture = (id<MTLTexture>)info->colors[i].resolve_texture;
+      color.resolveLevel = info->colors[i].resolve_level;
+      color.resolveSlice = info->colors[i].resolve_slice;
+      color.resolveDepthPlane = info->colors[i].resolve_depth_plane;
+    }
   }
 
   if (info->depth.texture) {
@@ -472,6 +475,14 @@ _MTLCommandBuffer_renderCommandEncoder(void *obj) {
     descriptor.tileWidth = info->tile_width;
     descriptor.tileHeight = info->tile_height;
   }
+  return descriptor;
+}
+
+static NTSTATUS
+_MTLCommandBuffer_renderCommandEncoder(void *obj) {
+  struct unixcall_generic_obj_uint64_obj_ret *params = obj;
+  struct WMTRenderPassInfo *info = (struct WMTRenderPassInfo *)params->arg;
+  MTLRenderPassDescriptor *descriptor = build_render_pass_descriptor(info);
 
   params->ret = (obj_handle_t)[(id<MTLCommandBuffer>)params->handle renderCommandEncoderWithDescriptor:descriptor];
 
@@ -1487,6 +1498,14 @@ _MTLDevice_newTemporalScaler(void *obj) {
   }
   #endif
   desc.autoExposureEnabled = info->auto_exposure;
+  if (info->reactive_mask_enabled && [desc respondsToSelector:@selector(setReactiveMaskTextureEnabled:)]) {
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(desc, @selector(setReactiveMaskTextureEnabled:), YES);
+    if ([desc respondsToSelector:@selector(setReactiveMaskTextureFormat:)]) {
+      ((void (*)(id, SEL, MTLPixelFormat))objc_msgSend)(
+          desc, @selector(setReactiveMaskTextureFormat:), to_metal_pixel_format(info->reactive_mask_format)
+      );
+    }
+  }
 
   struct sigaction old_action[sizeof(SIGNALS) / sizeof(int)], new_action;
   if (@available(macOS 16, *)) {} else {
@@ -1545,6 +1564,11 @@ _MTLCommandBuffer_encodeTemporalScale(void *obj) {
   scaler.jitterOffsetX = props->jitter_offset_x;
   scaler.jitterOffsetY = props->jitter_offset_y;
   scaler.preExposure = props->pre_exposure;
+  if (props->reactive_texture && [scaler respondsToSelector:@selector(setReactiveMaskTexture:)]) {
+    ((void (*)(id, SEL, id<MTLTexture>))objc_msgSend)(
+        scaler, @selector(setReactiveMaskTexture:), (id<MTLTexture>)props->reactive_texture
+    );
+  }
   [scaler encodeToCommandBuffer:cmdbuf];
   return STATUS_SUCCESS;
 }
@@ -3259,6 +3283,293 @@ NTSTATUS _CacheWriter_alloc_init(void *obj);
 NTSTATUS _CacheWriter_set(void *obj);
 NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
 
+static NSString *
+pass_label_for_id(uint32_t label_id) {
+  switch ((enum WMTPassLabelId)label_id) {
+  case WMTPassLabelClear:
+    return @"ClearPass";
+  case WMTPassLabelResolve:
+    return @"ResolvePass";
+  case WMTPassLabelBeginScaler:
+    return @"BeginScaler";
+  case WMTPassLabelEndScaler:
+    return @"EndScaler";
+  case WMTPassLabelPresent:
+    return @"PresentPass";
+  default:
+    return nil;
+  }
+}
+
+static NTSTATUS
+_NSObject_releaseBatch(void *obj) {
+  struct unixcall_nsobject_releasebatch *params = obj;
+  const obj_handle_t *handles = (const obj_handle_t *)params->objs.ptr;
+  @autoreleasepool {
+    for (uint64_t i = 0; i < params->count; i++) {
+      if (handles[i] != NULL_OBJECT_HANDLE)
+        [(NSObject *)handles[i] release];
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLBuffer_updateContentsStrided(void *obj) {
+  struct unixcall_mtlbuffer_updatecontents_strided *params = obj;
+  id<MTLBuffer> buffer = (id<MTLBuffer>)params->buffer;
+  char *dst_base = (char *)[buffer contents] + params->dst_offset;
+  const char *src_base = (const char *)params->src.ptr;
+  uint64_t total_written = 0;
+  for (uint64_t slice = 0; slice < params->slices; slice++) {
+    char *dst_slice = dst_base + slice * params->dst_slice_pitch;
+    const char *src_slice = src_base + slice * params->src_slice_pitch;
+    if (params->dst_row_pitch == params->src_row_pitch && params->dst_row_pitch == params->row_bytes) {
+      uint64_t slice_bytes = params->rows * params->row_bytes;
+      memcpy(dst_slice, src_slice, slice_bytes);
+      total_written = slice * params->dst_slice_pitch + slice_bytes;
+    } else {
+      for (uint64_t row = 0; row < params->rows; row++) {
+        memcpy(dst_slice + row * params->dst_row_pitch, src_slice + row * params->src_row_pitch, params->row_bytes);
+      }
+      if (params->rows > 0)
+        total_written = slice * params->dst_slice_pitch + (params->rows - 1) * params->dst_row_pitch + params->row_bytes;
+    }
+  }
+  if (total_written > 0 && [buffer storageMode] == MTLStorageModeManaged)
+    [buffer didModifyRange:NSMakeRange(params->dst_offset, total_written)];
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLResidencySet_applyBatch(void *obj) {
+  struct unixcall_mtlresidencyset_applybatch *params = obj;
+  id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
+  @autoreleasepool {
+    if (params->add_count > 0 && params->adds.ptr) {
+      [set addAllocations:(id<MTLAllocation> const *)params->adds.ptr count:params->add_count];
+    }
+    if (params->remove_count > 0 && params->removes.ptr) {
+      [set removeAllocations:(id<MTLAllocation> const *)params->removes.ptr count:params->remove_count];
+    }
+    if (params->commit) {
+      [set commit];
+    }
+    if (params->release_removed && params->remove_count > 0 && params->removes.ptr) {
+      const obj_handle_t *removes = (const obj_handle_t *)params->removes.ptr;
+      for (uint64_t i = 0; i < params->remove_count; i++) {
+        if (removes[i] != NULL_OBJECT_HANDLE)
+          [(NSObject *)removes[i] release];
+      }
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
+static NTSTATUS
+_MTLCommandBuffer_encodePasses(void *obj) {
+  struct unixcall_mtlcommandbuffer_encodepasses *params = obj;
+  const struct WMTPassBatchItem *items = (const struct WMTPassBatchItem *)params->items.ptr;
+  @autoreleasepool {
+    id<MTLCommandBuffer> cmdbuf = (id<MTLCommandBuffer>)params->cmdbuf;
+    if (!cmdbuf) {
+      cmdbuf = [[(id<MTLCommandQueue>)params->queue commandBuffer] retain];
+      params->ret_cmdbuf = (obj_handle_t)cmdbuf;
+    } else {
+      params->ret_cmdbuf = params->cmdbuf;
+    }
+
+    for (uint64_t i = 0; i < params->count; i++) {
+      const struct WMTPassBatchItem *item = &items[i];
+      const struct WMTFenceOp *waits = (const struct WMTFenceOp *)item->wait_fences.ptr;
+      const struct WMTFenceOp *updates = (const struct WMTFenceOp *)item->update_fences.ptr;
+      NSString *label = pass_label_for_id(item->label_id);
+
+      switch ((enum WMTPassBatchType)item->type) {
+      case WMTPassBatchTypeRender: {
+        MTLRenderPassDescriptor *desc = build_render_pass_descriptor((const struct WMTRenderPassInfo *)item->u.render.render_pass_info.ptr);
+        id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:desc];
+        [desc release];
+        if (label)
+          encoder.label = label;
+        for (uint32_t f = 0; f < item->wait_fence_count; f++) {
+          [encoder waitForFence:(id<MTLFence>)waits[f].fence beforeStages:(MTLRenderStages)waits[f].stages];
+        }
+        if (item->u.render.cmd_head.ptr) {
+          struct unixcall_generic_obj_cmd_noret sub;
+          sub.encoder = (obj_handle_t)encoder;
+          sub.cmd_head = item->u.render.cmd_head;
+          _MTLRenderCommandEncoder_encodeCommands(&sub);
+        }
+        for (uint32_t f = 0; f < item->update_fence_count; f++) {
+          [encoder updateFence:(id<MTLFence>)updates[f].fence afterStages:(MTLRenderStages)updates[f].stages];
+        }
+        [encoder endEncoding];
+        break;
+      }
+      case WMTPassBatchTypeCompute: {
+        id<MTLComputeCommandEncoder> encoder = [cmdbuf
+            computeCommandEncoderWithDispatchType:item->u.compute.concurrent ? MTLDispatchTypeConcurrent
+                                                                             : MTLDispatchTypeSerial];
+        if (label)
+          encoder.label = label;
+        for (uint32_t f = 0; f < item->wait_fence_count; f++) {
+          [encoder waitForFence:(id<MTLFence>)waits[f].fence];
+        }
+        if (item->u.compute.cmd_head.ptr) {
+          struct unixcall_generic_obj_cmd_noret sub;
+          sub.encoder = (obj_handle_t)encoder;
+          sub.cmd_head = item->u.compute.cmd_head;
+          _MTLComputeCommandEncoder_encodeCommands(&sub);
+        }
+        for (uint32_t f = 0; f < item->update_fence_count; f++) {
+          [encoder updateFence:(id<MTLFence>)updates[f].fence];
+        }
+        [encoder endEncoding];
+        break;
+      }
+      case WMTPassBatchTypeBlit: {
+        id<MTLBlitCommandEncoder> encoder = [cmdbuf blitCommandEncoder];
+        if (label)
+          encoder.label = label;
+        for (uint32_t f = 0; f < item->wait_fence_count; f++) {
+          [encoder waitForFence:(id<MTLFence>)waits[f].fence];
+        }
+        if (item->u.blit.cmd_head.ptr) {
+          struct unixcall_generic_obj_cmd_noret sub;
+          sub.encoder = (obj_handle_t)encoder;
+          sub.cmd_head = item->u.blit.cmd_head;
+          _MTLBlitCommandEncoder_encodeCommands(&sub);
+        }
+        for (uint32_t f = 0; f < item->update_fence_count; f++) {
+          [encoder updateFence:(id<MTLFence>)updates[f].fence];
+        }
+        [encoder endEncoding];
+        break;
+      }
+      case WMTPassBatchTypeSpatialScale: {
+        id<MTLFence> scaler_fence = (id<MTLFence>)item->u.spatial_scale.fence;
+        if (item->wait_fence_count > 0 || scaler_fence) {
+          id<MTLBlitCommandEncoder> begin_enc = [cmdbuf blitCommandEncoder];
+          begin_enc.label = @"BeginScaler";
+          for (uint32_t f = 0; f < item->wait_fence_count; f++)
+            [begin_enc waitForFence:(id<MTLFence>)waits[f].fence];
+          if (scaler_fence)
+            [begin_enc updateFence:scaler_fence];
+          [begin_enc endEncoding];
+        }
+        id<MTLFXSpatialScaler> scaler = (id<MTLFXSpatialScaler>)item->u.spatial_scale.scaler;
+        scaler.colorTexture = (id<MTLTexture>)item->u.spatial_scale.color;
+        scaler.outputTexture = (id<MTLTexture>)item->u.spatial_scale.output;
+        scaler.fence = scaler_fence;
+        [scaler encodeToCommandBuffer:cmdbuf];
+        if (item->update_fence_count > 0) {
+          id<MTLBlitCommandEncoder> end_enc = [cmdbuf blitCommandEncoder];
+          end_enc.label = @"EndScaler";
+          if (scaler_fence)
+            [end_enc waitForFence:scaler_fence];
+          for (uint32_t f = 0; f < item->update_fence_count; f++)
+            [end_enc updateFence:(id<MTLFence>)updates[f].fence];
+          [end_enc endEncoding];
+        }
+        break;
+      }
+      case WMTPassBatchTypeTemporalScale: {
+        id<MTLFence> scaler_fence = (id<MTLFence>)item->u.temporal_scale.fence;
+        if (item->wait_fence_count > 0 || scaler_fence) {
+          id<MTLBlitCommandEncoder> begin_enc = [cmdbuf blitCommandEncoder];
+          begin_enc.label = @"BeginScaler";
+          for (uint32_t f = 0; f < item->wait_fence_count; f++)
+            [begin_enc waitForFence:(id<MTLFence>)waits[f].fence];
+          if (scaler_fence)
+            [begin_enc updateFence:scaler_fence];
+          [begin_enc endEncoding];
+        }
+        id<MTLFXTemporalScaler> scaler = (id<MTLFXTemporalScaler>)item->u.temporal_scale.scaler;
+        scaler.colorTexture = (id<MTLTexture>)item->u.temporal_scale.color;
+        scaler.outputTexture = (id<MTLTexture>)item->u.temporal_scale.output;
+        scaler.depthTexture = (id<MTLTexture>)item->u.temporal_scale.depth;
+        scaler.motionTexture = (id<MTLTexture>)item->u.temporal_scale.motion;
+        scaler.exposureTexture = (id<MTLTexture>)item->u.temporal_scale.exposure;
+        scaler.fence = scaler_fence;
+        const struct WMTFXTemporalScalerProps *props =
+            (const struct WMTFXTemporalScalerProps *)item->u.temporal_scale.props.ptr;
+        scaler.inputContentWidth = props->input_content_width;
+        scaler.inputContentHeight = props->input_content_height;
+        scaler.reset = props->reset;
+        scaler.depthReversed = props->depth_reversed;
+        scaler.motionVectorScaleX = props->motion_vector_scale_x;
+        scaler.motionVectorScaleY = props->motion_vector_scale_y;
+        scaler.jitterOffsetX = props->jitter_offset_x;
+        scaler.jitterOffsetY = props->jitter_offset_y;
+        scaler.preExposure = props->pre_exposure;
+        if (props->reactive_texture && [scaler respondsToSelector:@selector(setReactiveMaskTexture:)]) {
+          ((void (*)(id, SEL, id<MTLTexture>))objc_msgSend)(
+              scaler, @selector(setReactiveMaskTexture:), (id<MTLTexture>)props->reactive_texture
+          );
+        }
+        [scaler encodeToCommandBuffer:cmdbuf];
+        if (item->update_fence_count > 0) {
+          id<MTLBlitCommandEncoder> end_enc = [cmdbuf blitCommandEncoder];
+          end_enc.label = @"EndScaler";
+          if (scaler_fence)
+            [end_enc waitForFence:scaler_fence];
+          for (uint32_t f = 0; f < item->update_fence_count; f++)
+            [end_enc updateFence:(id<MTLFence>)updates[f].fence];
+          [end_enc endEncoding];
+        }
+        break;
+      }
+      case WMTPassBatchTypeSignalEvent: {
+        [cmdbuf encodeSignalEvent:(id<MTLEvent>)item->u.event_op.event value:item->u.event_op.value];
+        break;
+      }
+      case WMTPassBatchTypeWaitForEvent: {
+        [cmdbuf encodeWaitForEvent:(id<MTLEvent>)item->u.event_op.event value:item->u.event_op.value];
+        break;
+      }
+      case WMTPassBatchTypePresent: {
+        CAMetalLayer *layer = (CAMetalLayer *)item->u.present.layer;
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable)
+          break;
+        MTLRenderPassDescriptor *desc = [[MTLRenderPassDescriptor alloc] init];
+        desc.colorAttachments[0].texture = [drawable texture];
+        desc.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [cmdbuf renderCommandEncoderWithDescriptor:desc];
+        [desc release];
+        for (uint32_t f = 0; f < item->wait_fence_count; f++) {
+          [encoder waitForFence:(id<MTLFence>)waits[f].fence beforeStages:(MTLRenderStages)waits[f].stages];
+        }
+        [encoder setFragmentTexture:(id<MTLTexture>)item->u.present.backbuffer atIndex:0];
+        [encoder setFragmentTexture:(id<MTLTexture>)item->u.present.gamma_lut atIndex:1];
+        [encoder setFragmentBytes:item->u.present.metadata.ptr length:item->u.present.metadata_size atIndex:0];
+        [encoder setRenderPipelineState:(id<MTLRenderPipelineState>)item->u.present.pso];
+        MTLViewport vp = {0, 0, item->u.present.drawable_width, item->u.present.drawable_height, 0, 1};
+        [encoder setViewport:vp];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        for (uint32_t f = 0; f < item->update_fence_count; f++) {
+          [encoder updateFence:(id<MTLFence>)updates[f].fence afterStages:(MTLRenderStages)updates[f].stages];
+        }
+        [encoder endEncoding];
+        if (item->u.present.present_after > 0.0) {
+          [cmdbuf presentDrawable:drawable afterMinimumDuration:item->u.present.present_after];
+        } else {
+          [cmdbuf presentDrawable:drawable];
+        }
+        break;
+      }
+      }
+    }
+
+    if (params->commit) {
+      [cmdbuf commit];
+    }
+  }
+  return STATUS_SUCCESS;
+}
+
 const void *__wine_unix_call_funcs[] = {
     &_NSObject_retain,
     &_NSObject_release,
@@ -3407,6 +3718,10 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_DispatchData_copyBytes,
+    &_NSObject_releaseBatch,
+    &_MTLBuffer_updateContentsStrided,
+    &_MTLResidencySet_applyBatch,
+    &_MTLCommandBuffer_encodePasses,
 };
 
 #ifndef DXMT_NATIVE
@@ -3558,5 +3873,9 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
     &_DispatchData_copyBytes,
+    &_NSObject_releaseBatch,
+    &_MTLBuffer_updateContentsStrided,
+    &_MTLResidencySet_applyBatch,
+    &_MTLCommandBuffer_encodePasses,
 };
 #endif

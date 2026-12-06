@@ -45,6 +45,9 @@ private:
   };
 
   std::queue<Allocation> fifo;
+  std::vector<Allocation> adhoc_pool_;
+  size_t adhoc_pool_bytes_ = 0;
+  static constexpr size_t kMaxAdhocPoolBytes = 64ull * 1024ull * 1024ull;
   mutex mutex_;
   Allocator allocator_;
 };
@@ -65,6 +68,7 @@ public:
     Block() = default;
     Block(const Block &copy) = delete;
     Block(Block &&move) = default;
+    Block &operator=(Block &&move) = default;
   };
 
   Block
@@ -94,28 +98,48 @@ public:
     WMT::Reference<WMT::Buffer> buffer;
     uint64_t gpu_address;
     void *mapped_address;
+    bool owns_memory = false;
 
     ~Block() {
-      if (mapped_address) {
+      if (mapped_address && owns_memory) {
         free(mapped_address);
-        mapped_address = nullptr;
       }
+      mapped_address = nullptr;
+      owns_memory = false;
     };
 
     Block() = default;
 
     Block(const Block &) = delete;
-    Block(Block &&move) {
+    Block(Block &&move) noexcept {
       buffer = std::move(move.buffer);
       gpu_address = move.gpu_address;
       mapped_address = move.mapped_address;
+      owns_memory = move.owns_memory;
       move.mapped_address = nullptr;
+      move.owns_memory = false;
+    };
+    Block &
+    operator=(Block &&move) noexcept {
+      if (this != &move) {
+        if (mapped_address && owns_memory) {
+          free(mapped_address);
+        }
+        buffer = std::move(move.buffer);
+        gpu_address = move.gpu_address;
+        mapped_address = move.mapped_address;
+        owns_memory = move.owns_memory;
+        move.mapped_address = nullptr;
+        move.owns_memory = false;
+      }
+      return *this;
     };
   };
 
   Block
   allocate(size_t block_size) {
     Block block{};
+    block.owns_memory = placed_buffer_;
     block.mapped_address = placed_buffer_ ? malloc(block_size) : nullptr;
     WMTBufferInfo info;
     info.options = buffer_info_;
@@ -123,6 +147,9 @@ public:
     info.length = block_size;
     block.buffer = device_.newBuffer(info);
     block.gpu_address = info.gpu_address;
+    if (!placed_buffer_ && !(buffer_info_ & WMTResourceStorageModeManaged)) {
+      block.mapped_address = info.memory.get_accessible_or_null();
+    }
     return block;
   };
 
@@ -141,9 +168,19 @@ public:
     Block() = default;
 
     Block(const Block &) = delete;
-    Block(Block &&move) {
+    Block(Block &&move) noexcept {
       ptr = move.ptr;
       move.ptr = nullptr;
+    };
+    Block &
+    operator=(Block &&move) noexcept {
+      if (this != &move) {
+        if (ptr)
+          free(ptr);
+        ptr = move.ptr;
+        move.ptr = nullptr;
+      }
+      return *this;
     };
 
     ~Block() {
@@ -188,13 +225,38 @@ template <typename Allocator, size_t BlockSize, class mutex>
 void
 RingBumpState<Allocator, BlockSize, mutex>::free_blocks(uint64_t coherent_id) {
   std::lock_guard<mutex> lock(mutex_);
+  if (coherent_id == ~0ull) {
+    adhoc_pool_.clear();
+    adhoc_pool_bytes_ = 0;
+  } else if (!adhoc_pool_.empty()) {
+    size_t write = 0;
+    for (size_t i = 0; i < adhoc_pool_.size(); i++) {
+      auto &entry = adhoc_pool_[i];
+      if (++entry.inc_time_to_live > kStagingBlockLifetime) {
+        adhoc_pool_bytes_ -= entry.total_size;
+      } else {
+        if (write != i)
+          adhoc_pool_[write] = std::move(entry);
+        write++;
+      }
+    }
+    adhoc_pool_.resize(write);
+  }
   while (!fifo.empty()) {
     auto &front = fifo.front();
     if (front.last_used_seq_id > coherent_id)
       break;
     auto expired = (coherent_id - front.last_used_seq_id) > kStagingBlockLifetime ||
-                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == -1ull;
+                   front.inc_time_to_live > kStagingBlockLifetime || coherent_id == ~0ull;
     auto adhoc = front.total_size != BlockSize;
+    if (adhoc && !expired && adhoc_pool_bytes_ + front.total_size <= kMaxAdhocPoolBytes) {
+      front.allocated_size = 0;
+      front.inc_time_to_live = 0;
+      adhoc_pool_bytes_ += front.total_size;
+      adhoc_pool_.push_back(std::move(front));
+      fifo.pop();
+      continue;
+    }
     if (expired || adhoc) {
       // can be deallocated
       fifo.pop();
@@ -210,10 +272,45 @@ RingBumpState<Allocator, BlockSize, mutex>::Allocation &
 RingBumpState<Allocator, BlockSize, mutex>::allocate_or_reuse_block(
     uint64_t seq_id, uint64_t coherent_id, size_t block_size
 ) {
+  if (block_size > BlockSize && !adhoc_pool_.empty()) {
+    size_t best_idx = adhoc_pool_.size();
+    size_t best_size = ~size_t(0);
+    for (size_t i = 0; i < adhoc_pool_.size(); i++) {
+      auto sz = adhoc_pool_[i].total_size;
+      if (sz >= block_size && sz <= block_size * 2 && sz < best_size) {
+        best_size = sz;
+        best_idx = i;
+      }
+    }
+    if (best_idx < adhoc_pool_.size()) {
+      auto reused = std::move(adhoc_pool_[best_idx]);
+      adhoc_pool_bytes_ -= reused.total_size;
+      adhoc_pool_.erase(adhoc_pool_.begin() + best_idx);
+      reused.last_used_seq_id = seq_id;
+      reused.allocated_size = 0;
+      reused.inc_time_to_live = 0;
+      fifo.push(std::move(reused));
+      return fifo.back();
+    }
+  }
   while (!fifo.empty()) {
     auto &front = fifo.front();
-    if (front.last_used_seq_id < coherent_id) {
+    if (front.last_used_seq_id <= coherent_id) {
       if (front.total_size != BlockSize) {
+        if (front.total_size >= block_size && front.total_size <= block_size * 2) {
+          front.last_used_seq_id = seq_id;
+          front.allocated_size = 0;
+          front.inc_time_to_live = 0;
+          fifo.push(std::move(front));
+          fifo.pop();
+          return fifo.back();
+        }
+        if (adhoc_pool_bytes_ + front.total_size <= kMaxAdhocPoolBytes) {
+          front.allocated_size = 0;
+          front.inc_time_to_live = 0;
+          adhoc_pool_bytes_ += front.total_size;
+          adhoc_pool_.push_back(std::move(front));
+        }
         fifo.pop();
         continue;
       } else if (front.total_size >= block_size) {
