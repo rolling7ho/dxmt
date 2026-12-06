@@ -65,17 +65,19 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
     return E_OUTOFMEMORY;
   gpu_heap_offset_ = 0;
 
-  WMTBufferInfo buffer_info;
-  buffer_info.memory.set(gpu_heap_);
-  buffer_info.length = kGPUHeapSize;
-  buffer_info.options = WMTResourceHazardTrackingModeUntracked;
-  gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
-
   if (!gpu_heap_buffer_) {
-    ERR("CommandAllocator: failed to allocate gpu buffer");
-    return E_FAIL;
+    WMTBufferInfo buffer_info;
+    buffer_info.memory.set(gpu_heap_);
+    buffer_info.length = kGPUHeapSize;
+    buffer_info.options = WMTResourceHazardTrackingModeUntracked;
+    gpu_heap_buffer_ = device_->GetMTLDevice().newBuffer(buffer_info);
+
+    if (!gpu_heap_buffer_) {
+      ERR("CommandAllocator: failed to allocate gpu buffer");
+      return E_FAIL;
+    }
+    gpu_heap_buffer_address_ = buffer_info.gpu_address;
   }
-  gpu_heap_buffer_address_ = buffer_info.gpu_address;
 
   encoder_current = nullptr;
   encoder_last = nullptr;
@@ -136,6 +138,9 @@ MTLD3D12CommandAllocatorImpl::Reset() {
         break;
       case EncoderType::Resolve:
         reinterpret_cast<ResolveEncoderData *>(next)->~ResolveEncoderData();
+        break;
+      case EncoderType::TemporalUpscale:
+        reinterpret_cast<TemporalUpscaleEncoderData *>(next)->~TemporalUpscaleEncoderData();
         break;
       }
       next = next->next;

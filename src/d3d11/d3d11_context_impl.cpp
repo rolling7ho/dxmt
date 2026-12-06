@@ -1244,8 +1244,12 @@ public:
         // So it's legal?
         UNIMPLEMENTED("update buffer: staging");
       } else if (auto bindable = GetResourceCommon(pDstResource)) {
-        auto [staging_buffer, offset] = AllocateStagingBuffer(copy_len, 16);
-        staging_buffer.updateContents(offset, pSrcData, copy_len);
+        auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(copy_len, 16);
+        if (mapped) {
+          std::memcpy(mapped, pSrcData, copy_len);
+        } else {
+          staging_buffer.updateContents(offset, pSrcData, copy_len);
+        }
         SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
         EmitOP([staging_buffer, offset, dst = bindable->buffer(), copy_offset, copy_len](ArgumentEncodingContext &enc) {
           auto [dst_buffer, dst_offset] = enc.access(dst, copy_offset, copy_len, ResourceAccess::Write);
@@ -3276,7 +3280,7 @@ public:
 
   template <typename T> moveonly_list<T> AllocateCommandData(size_t n = 1);
 
-  std::tuple<WMT::Buffer, uint64_t> AllocateStagingBuffer(size_t size, size_t alignment);
+  std::tuple<WMT::Buffer, uint64_t, void *> AllocateStagingBuffer(size_t size, size_t alignment);
   void UseCopyDestination(Rc<StagingResource> &);
   void UseCopySource(Rc<StagingResource> &);
 
@@ -4215,21 +4219,30 @@ public:
 
     if (auto dst = GetTexture(cmd.pDst)) {
       auto bytes_per_depth_slice = cmd.EffectiveRows * cmd.EffectiveBytesPerRow;
-      auto [staging_buffer, offset] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
-      if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          auto dst_offset = offset + depthSlice * bytes_per_depth_slice;
-          const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
-          staging_buffer.updateContents(dst_offset, src, bytes_per_depth_slice);
-        }
-      } else {
-        for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
-          for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
-            auto dst_offset = offset + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice;
-            const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
-            staging_buffer.updateContents(dst_offset, src,  cmd.EffectiveBytesPerRow);
+      auto [staging_buffer, offset, mapped] = AllocateStagingBuffer(bytes_per_depth_slice * cmd.DstSize.depth, 16);
+      if (mapped) {
+        char *dst_base = reinterpret_cast<char *>(mapped);
+        if (cmd.EffectiveBytesPerRow == SrcRowPitch) {
+          for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+            const char *src = ((const char *)pSrcData) + depthSlice * SrcDepthPitch;
+            std::memcpy(dst_base + depthSlice * bytes_per_depth_slice, src, bytes_per_depth_slice);
+          }
+        } else {
+          for (unsigned depthSlice = 0; depthSlice < cmd.DstSize.depth; depthSlice++) {
+            for (unsigned row = 0; row < cmd.EffectiveRows; row++) {
+              const char *src = ((const char *)pSrcData) + row * SrcRowPitch + depthSlice * SrcDepthPitch;
+              std::memcpy(
+                  dst_base + row * cmd.EffectiveBytesPerRow + depthSlice * bytes_per_depth_slice, src,
+                  cmd.EffectiveBytesPerRow
+              );
+            }
           }
         }
+      } else {
+        staging_buffer.updateContentsStrided(
+            offset, pSrcData, cmd.EffectiveBytesPerRow, cmd.EffectiveBytesPerRow, SrcRowPitch, cmd.EffectiveRows,
+            bytes_per_depth_slice, SrcDepthPitch, cmd.DstSize.depth
+        );
       }
       SwitchToBlitEncoder(CommandBufferState::UpdateBlitEncoderActive);
       EmitOP([staging_buffer, offset, dst = std::move(dst), cmd = std::move(cmd),
@@ -5312,7 +5325,7 @@ public:
       scaler_entry.output_pixel_format = output->pixelFormat();
       scaler_entry.depth_pixel_format = depth->pixelFormat();
       scaler_entry.motion_vector_pixel_format = motion_vector_format;
-      WMTFXTemporalScalerInfo info;
+      WMTFXTemporalScalerInfo info{};
       info.color_format = scaler_entry.color_pixel_format;
       info.output_format = scaler_entry.output_pixel_format;
       info.depth_format = scaler_entry.depth_pixel_format;
@@ -5372,6 +5385,7 @@ public:
                           pDesc->JitterOffsetX,
                           pDesc->JitterOffsetY,
                           pDesc->PreExposure,
+                          NULL_OBJECT_HANDLE,
                       },
                   motion_vector_format, mv_downscaled = std::move(mv_downscaled)
                 ](ArgumentEncodingContext &enc) mutable {
@@ -5460,8 +5474,12 @@ public:
       ManagedDeviceChild(pDevice),
       context_flag(context_flag),
       cmdlist_pool(pPool),
-      staging_allocator({pDevice->GetMTLDevice(), WMTResourceOptionCPUCacheModeWriteCombined |
-                                       WMTResourceHazardTrackingModeUntracked | WMTResourceStorageModeManaged, false
+      staging_allocator({
+          pDevice->GetMTLDevice(),
+          WMTResourceOptionCPUCacheModeWriteCombined | WMTResourceHazardTrackingModeUntracked |
+              (pDevice->GetMTLDevice().hasUnifiedMemory() ? WMTResourceStorageModeShared
+                                                          : WMTResourceStorageModeManaged),
+          false
       }),
       cpu_command_allocator({}) {};
 
@@ -5534,10 +5552,11 @@ public:
     return moveonly_list<T>((T *)allocate_cpu_heap(sizeof(T) * n, alignof(T)), n);
   }
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<WMT::Buffer, uint64_t, void *>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(1, 0, size, alignment);
-    return {block.buffer, offset};
+    void *mapped = block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr;
+    return {block.buffer, offset, mapped};
   }
 
   void *

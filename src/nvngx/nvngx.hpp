@@ -3,7 +3,11 @@
 struct ID3D11Resource;
 struct ID3D12Resource;
 
+#ifdef _WIN32
+#define NVNGX_API extern "C" __declspec(dllexport)
+#else
 #define NVNGX_API extern "C"
+#endif
 
 enum NVNGX_RESULT : unsigned int {
   NVNGX_RESULT_OK = 1,
@@ -91,6 +95,8 @@ struct NVNGX_FeatureRequirement {
 #define NVNGX_Parameter_Reset "Reset"
 #define NVNGX_Parameter_ExposureTexture "ExposureTexture"
 #define NVNGX_Parameter_DLSS_Pre_Exposure "DLSS.Pre.Exposure"
+#define NVNGX_Parameter_DLSS_Exposure_Scale "DLSS.Exposure.Scale"
+#define NVNGX_Parameter_DLSS_Input_Bias_Current_Color_Mask "DLSS.Input.Bias.Current.Color.Mask"
 #define NVNGX_Parameter_MV_Scale_X "MV.Scale.X"
 #define NVNGX_Parameter_MV_Scale_Y "MV.Scale.Y"
 #define NVNGX_Parameter_Jitter_Offset_X "Jitter.Offset.X"

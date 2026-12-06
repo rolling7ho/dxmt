@@ -18,6 +18,7 @@
  */
 
 #include <metal_common>
+#include <metal_integer>
 #include <metal_texture>
 #include <metal_math>
 #include "dxmt_command_constants.hpp"
@@ -303,6 +304,7 @@ constant bool present_with_hdr_metadata [[function_constant(kPresentFCIndex_With
 constant bool present_backbuffer_is_ms [[function_constant(kPresentFCIndex_BackbufferIsMS)]];
 constant bool present_backbuffer_is_not_ms = !present_backbuffer_is_ms;
 constant bool present_gamma_enabled [[function_constant(kPresentFCIndex_GammaEnabled)]];
+constant bool present_sharpen_enabled [[function_constant(kPresentFCIndex_SharpenEnabled)]];
 
 constexpr sampler s(coord::normalized);
 constexpr sampler gamma_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
@@ -311,6 +313,7 @@ struct DXMTPresentMetadata {
   float edr_scale;
   float max_content_luminance;
   float max_display_luminance;
+  float sharpness;
 };
 
 float3 to_srgb(float3 linear) {
@@ -331,6 +334,31 @@ float3 to_srgb(float3 linear) {
       output += source_ms.read(uint2(input.position.xy), i);
     }
     output /= count;
+  } else if (present_sharpen_enabled && present_backbuffer_size_matched && !present_hdr_pq && !present_with_hdr_metadata) {
+    int2 p = int2(input.position.xy);
+    int2 last = int2(int(source.get_width()) - 1, int(source.get_height()) - 1);
+    float4 e = source.read(uint2(clamp(p, int2(0), last)));
+    float3 b = source.read(uint2(clamp(p + int2(0, -1), int2(0), last))).rgb;
+    float3 d = source.read(uint2(clamp(p + int2(-1, 0), int2(0), last))).rgb;
+    float3 f = source.read(uint2(clamp(p + int2(1, 0), int2(0), last))).rgb;
+    float3 h = source.read(uint2(clamp(p + int2(0, 1), int2(0), last))).rgb;
+    float bL = b.b * 0.5 + (b.r * 0.5 + b.g);
+    float dL = d.b * 0.5 + (d.r * 0.5 + d.g);
+    float eL = e.b * 0.5 + (e.r * 0.5 + e.g);
+    float fL = f.b * 0.5 + (f.r * 0.5 + f.g);
+    float hL = h.b * 0.5 + (h.r * 0.5 + h.g);
+    float nz = 0.25 * (bL + dL + fL + hL) - eL;
+    float range = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);
+    nz = -0.5 * saturate(abs(nz) / max(range, 1.0e-5)) + 1.0;
+    float3 mn4 = min(min(b, d), min(f, h));
+    float3 mx4 = max(max(b, d), max(f, h));
+    float3 mn5 = min(mn4, e.rgb);
+    float3 mx5 = max(mx4, e.rgb);
+    float3 hitMin = mn5 / max(4.0 * mx4, 1.0e-5);
+    float3 hitMax = (1.0 - mx5) / min(4.0 * mn4 - 4.0, -1.0e-5);
+    float3 lobeRGB = max(-hitMin, hitMax);
+    float lobe = max(-(0.25 - 1.0 / 16.0), min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0)) * meta.sharpness * nz;
+    output = float4((lobe * (b + d + f + h) + e.rgb) / (4.0 * lobe + 1.0), e.a);
   } else {
     output = present_backbuffer_size_matched
       ? source.read(uint2(input.position.xy))

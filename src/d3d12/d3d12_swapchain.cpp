@@ -150,6 +150,9 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   dxmt::mutex mutex_;
 
   std::vector<Com<MTLD3D12Resource>> backbuffers_;
+  bool metalfx_spatial_enabled_ = false;
+  Rc<SpatialScaler> metalfx_scaler_;
+  Com<MTLD3D12Resource> upscaled_backbuffer_;
 
   bool
   LayerSupportEDR() {
@@ -179,6 +182,23 @@ public:
     if (!native_view_) {
       ERR("Failed to create metal view, it seems like your Wine has no exported symbols needed by DXMT.");
       abort();
+    }
+
+    if (env::getEnvVar("DXMT_METALFX_SPATIAL_SWAPCHAIN") == "1") {
+      if (pDevice->GetMTLDevice().supportsFXSpatialScaler()) {
+        float configured_factor = Config::getInstance().getOption<float>("d3d12.metalSpatialUpscaleFactor", 1.5f);
+        auto factor_env = env::getEnvVar("DXMT_METALFX_SPATIAL_FACTOR");
+        if (!factor_env.empty()) {
+          char *end = nullptr;
+          float parsed = std::strtof(factor_env.c_str(), &end);
+          if (end != factor_env.c_str())
+            configured_factor = parsed;
+        }
+        scale_factor = std::clamp(configured_factor, 1.0f, 2.0f);
+        metalfx_spatial_enabled_ = scale_factor > 1.0f;
+      } else {
+        WARN("D3D12SwapChain: MetalFX spatial scaler is not supported on this device");
+      }
     }
 
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
@@ -518,6 +538,8 @@ public:
     backbuffer_desc_.Format = desc_.Format;
 
     backbuffers_.clear();
+    upscaled_backbuffer_ = nullptr;
+    metalfx_scaler_ = nullptr;
     if (BufferCount == 0) {
       BufferCount = desc_.BufferCount;
     } else {
@@ -535,6 +557,30 @@ public:
         return E_FAIL;
       }
       backbuffers_.push_back(reinterpret_cast<MTLD3D12Resource *>(backbuffer.ptr()));
+    }
+
+    if (metalfx_spatial_enabled_ && backbuffer_desc_.Width > 1 && backbuffer_desc_.Height > 1) {
+      D3D12_RESOURCE_DESC upscaled_desc = backbuffer_desc_;
+      upscaled_desc.Width = std::max<UINT64>(1, (UINT64)(backbuffer_desc_.Width * scale_factor));
+      upscaled_desc.Height = std::max<UINT>(1, (UINT)(backbuffer_desc_.Height * scale_factor));
+      upscaled_desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      Com<ID3D12Resource> upscaled;
+      if (SUCCEEDED(dxmt::CreateCommittedTexture(
+              device_, &heap_props, D3D12_HEAP_FLAG_NONE, &upscaled_desc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+              IID_PPV_ARGS(&upscaled)
+          ))) {
+        upscaled_backbuffer_ = reinterpret_cast<MTLD3D12Resource *>(upscaled.ptr());
+        WMTFXSpatialScalerInfo scaler_info{};
+        scaler_info.color_format = backbuffers_[0]->texture->pixelFormat();
+        scaler_info.output_format = upscaled_backbuffer_->texture->pixelFormat();
+        scaler_info.input_width = (uint32_t)backbuffer_desc_.Width;
+        scaler_info.input_height = backbuffer_desc_.Height;
+        scaler_info.output_width = (uint32_t)upscaled_desc.Width;
+        scaler_info.output_height = upscaled_desc.Height;
+        metalfx_scaler_ = new SpatialScaler(device_->GetMTLDevice(), scaler_info);
+      } else {
+        WARN("D3D12SwapChain: failed to allocate MetalFX upscaled backbuffer");
+      }
     }
 
     return S_OK;
@@ -589,7 +635,7 @@ public:
             ConvertSwapChainFormat(desc_.Format), target_color_space, desc_.Width * scale_factor,
             desc_.Height * scale_factor, desc_.SampleDesc.Count
         )) {
-      // TODO(d3d12): flush command queue
+      queue_->WaitForIdle();
     }
   };
 
@@ -721,7 +767,14 @@ public:
     );
 
     auto &backbuffer = backbuffers_[presentation_count_ % backbuffers_.size()];
-    hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
+    if (metalfx_scaler_ && upscaled_backbuffer_) {
+      hr = queue_->PresentWithSpatialScale(
+          this->presenter.ptr(), metalfx_scaler_.ptr(), backbuffer.ptr(), upscaled_backbuffer_.ptr(),
+          present_semaphore_, vsync_duration
+      );
+    } else {
+      hr = queue_->Present(this->presenter.ptr(), backbuffer.ptr(), present_semaphore_, vsync_duration);
+    }
 
     presentation_count_ += 1;
 

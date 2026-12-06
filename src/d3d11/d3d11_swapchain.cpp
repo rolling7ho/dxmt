@@ -140,7 +140,15 @@ public:
     }
 
     if constexpr (EnableMetalFX) {
-      scale_factor = std::max(Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2), 1.0f);
+      float configured_factor = Config::getInstance().getOption<float>("d3d11.metalSpatialUpscaleFactor", 2.0f);
+      auto factor_env = env::getEnvVar("DXMT_METALFX_SPATIAL_FACTOR");
+      if (!factor_env.empty()) {
+        char *end = nullptr;
+        float parsed = std::strtof(factor_env.c_str(), &end);
+        if (end != factor_env.c_str())
+          configured_factor = parsed;
+      }
+      scale_factor = std::clamp(configured_factor, 1.0f, 2.0f);
     }
 
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_,

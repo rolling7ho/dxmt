@@ -281,10 +281,11 @@ public:
     cpu_coherent.wait(seq);
   };
 
-  std::tuple<WMT::Buffer, uint64_t>
+  std::tuple<WMT::Buffer, uint64_t, void *>
   AllocateStagingBuffer(size_t size, size_t alignment) {
     auto [block, offset] = staging_allocator.allocate(ready_for_encode, cpu_coherent.signaledValue(), size, alignment);
-    return {block.buffer, offset};
+    void *mapped = block.mapped_address ? ptr_add(block.mapped_address, offset) : nullptr;
+    return {block.buffer, offset, mapped};
   }
 
   std::pair<WMT::Buffer, uint64_t>

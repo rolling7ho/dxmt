@@ -1708,6 +1708,8 @@ struct WMTFXTemporalScalerInfo {
   bool auto_exposure;
   bool input_content_properties_enabled;
   bool requires_synchronous_initialization;
+  bool reactive_mask_enabled;
+  enum WMTPixelFormat reactive_mask_format;
 };
 
 struct WMTFXSpatialScalerInfo {
@@ -1733,6 +1735,7 @@ struct WMTFXTemporalScalerProps {
   float jitter_offset_x;
   float jitter_offset_y;
   float pre_exposure;
+  obj_handle_t reactive_texture;
 };
 
 WINEMETAL_API void MTLCommandBuffer_encodeTemporalScale(
@@ -2149,5 +2152,105 @@ WINEMETAL_API void MTLTexture_getBytes(
 );
 
 WINEMETAL_API uint64_t DispatchData_copyBytes(obj_handle_t data, void *dst, uint64_t dst_size);
+
+WINEMETAL_API void NSObject_releaseBatch(const obj_handle_t *objs, uint64_t count);
+
+WINEMETAL_API void MTLBuffer_updateContentsStrided(
+    obj_handle_t buffer, uint64_t dst_offset, struct WMTConstMemoryPointer src, uint64_t row_bytes,
+    uint64_t dst_row_pitch, uint64_t src_row_pitch, uint64_t rows, uint64_t dst_slice_pitch, uint64_t src_slice_pitch,
+    uint64_t slices
+);
+
+WINEMETAL_API void MTLResidencySet_applyBatch(
+    obj_handle_t residency_set, const obj_handle_t *adds, uint64_t add_count, const obj_handle_t *removes,
+    uint64_t remove_count, bool commit, bool release_removed
+);
+
+enum WMTPassBatchType : uint32_t {
+  WMTPassBatchTypeRender = 1,
+  WMTPassBatchTypeCompute = 2,
+  WMTPassBatchTypeBlit = 3,
+  WMTPassBatchTypeSpatialScale = 4,
+  WMTPassBatchTypeTemporalScale = 5,
+  WMTPassBatchTypeSignalEvent = 6,
+  WMTPassBatchTypeWaitForEvent = 7,
+  WMTPassBatchTypePresent = 8,
+};
+
+enum WMTPassLabelId : uint32_t {
+  WMTPassLabelNone = 0,
+  WMTPassLabelClear = 1,
+  WMTPassLabelResolve = 2,
+  WMTPassLabelBeginScaler = 3,
+  WMTPassLabelEndScaler = 4,
+  WMTPassLabelPresent = 5,
+};
+
+struct WMTFenceOp {
+  obj_handle_t fence;
+  uint64_t stages;
+};
+
+STATIC_ASSERT(sizeof(WMTFenceOp) == 16);
+
+struct WMTPassBatchItem {
+  uint32_t type;
+  uint32_t label_id;
+  struct WMTConstMemoryPointer wait_fences;
+  struct WMTConstMemoryPointer update_fences;
+  uint32_t wait_fence_count;
+  uint32_t update_fence_count;
+  union {
+    struct {
+      struct WMTConstMemoryPointer render_pass_info;
+      struct WMTConstMemoryPointer cmd_head;
+    } render;
+    struct {
+      struct WMTConstMemoryPointer cmd_head;
+      uint32_t concurrent;
+      uint32_t pad;
+    } compute;
+    struct {
+      struct WMTConstMemoryPointer cmd_head;
+    } blit;
+    struct {
+      obj_handle_t scaler;
+      obj_handle_t color;
+      obj_handle_t output;
+      obj_handle_t fence;
+    } spatial_scale;
+    struct {
+      obj_handle_t scaler;
+      obj_handle_t color;
+      obj_handle_t output;
+      obj_handle_t depth;
+      obj_handle_t motion;
+      obj_handle_t exposure;
+      obj_handle_t fence;
+      struct WMTConstMemoryPointer props;
+    } temporal_scale;
+    struct {
+      obj_handle_t event;
+      uint64_t value;
+    } event_op;
+    struct {
+      obj_handle_t layer;
+      obj_handle_t backbuffer;
+      obj_handle_t gamma_lut;
+      obj_handle_t pso;
+      struct WMTConstMemoryPointer metadata;
+      uint64_t metadata_size;
+      double drawable_width;
+      double drawable_height;
+      double present_after;
+    } present;
+  } u;
+};
+
+STATIC_ASSERT(sizeof(WMTPassBatchItem) == 104);
+
+WINEMETAL_API obj_handle_t MTLCommandBuffer_encodePasses(
+    obj_handle_t queue, obj_handle_t cmdbuf, const struct WMTPassBatchItem *items, uint64_t count, bool commit
+);
 
 #endif

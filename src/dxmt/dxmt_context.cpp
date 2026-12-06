@@ -905,14 +905,80 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
 
   readbacks.timestamp = timestamp_state_.flush(cmdbuf);
 
+  small_vector<WMTPassBatchItem, 32> batch_items;
+  small_vector<WMTRenderPassInfo, 16> batch_render_infos;
+  small_vector<WMTFenceOp, 64> batch_fence_ops;
+  small_vector<EncoderData *, 32> deferred_destroy;
+
+  auto destroy_encoder_data = [](EncoderData *enc) {
+    switch (enc->type) {
+    case EncoderType::Render:
+      static_cast<RenderEncoderData *>(enc)->~RenderEncoderData();
+      break;
+    case EncoderType::Compute:
+      static_cast<ComputeEncoderData *>(enc)->~ComputeEncoderData();
+      break;
+    case EncoderType::Blit:
+      static_cast<BlitEncoderData *>(enc)->~BlitEncoderData();
+      break;
+    case EncoderType::Present:
+      static_cast<PresentData *>(enc)->~PresentData();
+      break;
+    case EncoderType::Clear:
+      static_cast<ClearEncoderData *>(enc)->~ClearEncoderData();
+      break;
+    case EncoderType::Resolve:
+      static_cast<ResolveEncoderData *>(enc)->~ResolveEncoderData();
+      break;
+    case EncoderType::SpatialUpscale:
+      static_cast<SpatialUpscaleData *>(enc)->~SpatialUpscaleData();
+      break;
+    case EncoderType::SignalEvent:
+      static_cast<SignalEventData *>(enc)->~SignalEventData();
+      break;
+    case EncoderType::WaitForEvent:
+      static_cast<WaitForEventData *>(enc)->~WaitForEventData();
+      break;
+    case EncoderType::TemporalUpscale:
+      static_cast<TemporalUpscaleData *>(enc)->~TemporalUpscaleData();
+      break;
+    default:
+      break;
+    }
+  };
+
+  auto flush_batch = [&]() {
+    if (batch_items.empty())
+      return;
+    for (auto &item : batch_items) {
+      if (item.wait_fence_count)
+        item.wait_fences.set(batch_fence_ops.data() + (uintptr_t)item.wait_fences.get());
+      if (item.update_fence_count)
+        item.update_fences.set(batch_fence_ops.data() + (uintptr_t)item.update_fences.get());
+      if (item.type == WMTPassBatchTypeRender) {
+        item.u.render.render_pass_info.set(
+            batch_render_infos.data() + (uintptr_t)item.u.render.render_pass_info.get()
+        );
+      }
+    }
+    cmdbuf.encodePasses(batch_items.data(), batch_items.size(), false);
+    for (auto *enc : deferred_destroy)
+      destroy_encoder_data(enc);
+    batch_items.clear();
+    batch_render_infos.clear();
+    batch_fence_ops.clear();
+    deferred_destroy.clear();
+  };
+
   while (encoder_index) {
     auto current = encoders[encoder_count - encoder_index];
     switch (current->type) {
     case EncoderType::Render: {
       auto data = static_cast<RenderEncoderData *>(current);
-      WMTRenderPassInfo render_pass_info;
-      WMT::InitializeRenderPassInfo(render_pass_info);
-      {
+      if (unlikely(!data->gs_arg_marshal_tasks.empty() || !data->ts_arg_marshal_tasks.empty())) {
+        flush_batch();
+        WMTRenderPassInfo render_pass_info;
+        WMT::InitializeRenderPassInfo(render_pass_info);
         for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
           auto &color_data = data->colors[i];
           if (!color_data.attachment)
@@ -956,274 +1022,478 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         render_pass_info.render_target_array_length = data->render_target_array_length;
         render_pass_info.render_target_width = data->render_target_width;
         render_pass_info.render_target_height = data->render_target_height;
-      }
-      if (data->use_visibility_result) {
-        assert(readbacks.visibility);
-        render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
-      }
-      auto gpu_buffer_ = data->allocated_argbuf;
-      auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
-      data->fence_wait.forEach(
-          data->fence_wait_vertex, // if a fence is waited pre-raster, no need to wait again at fragment
-          [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
-          [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); }
-      );
-      encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
-      encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
-      encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
-      if (data->use_emulated_so)
-        encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
-      encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
-      encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
-      if (data->use_geometry || data->use_tessellation) {
-        encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
-        encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
-        if (data->use_tessellation) {
-          encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
-          encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+        if (data->use_visibility_result) {
+          assert(readbacks.visibility);
+          render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
         }
-        encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
-        encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
-        encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
-        encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
-      }
-      if (data->gs_arg_marshal_tasks.size()) {
-        auto task_count = data->gs_arg_marshal_tasks.size();
-        struct GS_MARSHAL_TASK {
-          uint64_t draw_args;
-          uint64_t dispatch_args_out;
-          uint64_t max_object_threadgroups;
-          uint32_t vertex_count_per_warp;
-          uint32_t end_of_command;
-        };
-        auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
-            queue_.AllocateArgumentBuffer(seq_id_, sizeof(GS_MARSHAL_TASK) * task_count);
-        auto tasks_data = (GS_MARSHAL_TASK *)mapped_task_data;
-        for (unsigned i = 0; i<task_count; i++) {
-          auto & task = data->gs_arg_marshal_tasks[i];
-          tasks_data[i].draw_args = task.draw_arguments_va;
-          tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
-          tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
-          tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
-          tasks_data[i].end_of_command = 0;
-          encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+        auto gpu_buffer_ = data->allocated_argbuf;
+        auto encoder = cmdbuf.renderCommandEncoder(render_pass_info);
+        data->fence_wait.forEach(
+            data->fence_wait_vertex,
+            [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStagePreRaster); },
+            [&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); }
+        );
+        encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
+        encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+        encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+        if (data->use_emulated_so)
+          encoder.setVertexBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+        encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+        encoder.setFragmentBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+        if (data->use_geometry || data->use_tessellation) {
+          encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_VERTEX_BUFFER);
+          encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+          if (data->use_tessellation) {
+            encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
+            encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+          }
+          encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+          encoder.setObjectBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+          encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+          encoder.setMeshBuffer(gpu_buffer_, 0, SM50_BINDING_INDEX_ARGUMENT_TABLE);
         }
-        tasks_data[task_count - 1].end_of_command = 1;
-        emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
-      }
-      if (data->ts_arg_marshal_tasks.size()) {
-        auto task_count = data->ts_arg_marshal_tasks.size();
-        struct TS_MARSHAL_TASK {
-          uint64_t draw_args;
-          uint64_t dispatch_args_out;
-          uint64_t max_object_threadgroups;
-          uint16_t control_point_count;
-          uint16_t patch_per_group;
-          uint32_t end_of_command;
-        };
-        auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
-            queue_.AllocateArgumentBuffer(seq_id_, sizeof(TS_MARSHAL_TASK) * task_count);
-        auto tasks_data = (TS_MARSHAL_TASK *)mapped_task_data;
-        for (unsigned i = 0; i<task_count; i++) {
-          auto & task = data->ts_arg_marshal_tasks[i];
-          tasks_data[i].draw_args = task.draw_arguments_va;
-          tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
-          tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
-          tasks_data[i].control_point_count = task.control_point_count;
-          tasks_data[i].patch_per_group = task.patch_per_group;
-          tasks_data[i].end_of_command = 0;
-          encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
-          encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+        if (data->gs_arg_marshal_tasks.size()) {
+          auto task_count = data->gs_arg_marshal_tasks.size();
+          struct GS_MARSHAL_TASK {
+            uint64_t draw_args;
+            uint64_t dispatch_args_out;
+            uint64_t max_object_threadgroups;
+            uint32_t vertex_count_per_warp;
+            uint32_t end_of_command;
+          };
+          auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
+              queue_.AllocateArgumentBuffer(seq_id_, sizeof(GS_MARSHAL_TASK) * task_count);
+          auto tasks_data = (GS_MARSHAL_TASK *)mapped_task_data;
+          for (unsigned i = 0; i < task_count; i++) {
+            auto &task = data->gs_arg_marshal_tasks[i];
+            tasks_data[i].draw_args = task.draw_arguments_va;
+            tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
+            tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
+            tasks_data[i].vertex_count_per_warp = task.vertex_count_per_warp;
+            tasks_data[i].end_of_command = 0;
+            encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
+            encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+          }
+          tasks_data[task_count - 1].end_of_command = 1;
+          emulated_cmd.MarshalGSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
         }
-        tasks_data[task_count - 1].end_of_command = 1;
-        emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
-      }
-      if (data->gs_arg_marshal_tasks.size() > 0 || data->ts_arg_marshal_tasks.size() > 0) {
+        if (data->ts_arg_marshal_tasks.size()) {
+          auto task_count = data->ts_arg_marshal_tasks.size();
+          struct TS_MARSHAL_TASK {
+            uint64_t draw_args;
+            uint64_t dispatch_args_out;
+            uint64_t max_object_threadgroups;
+            uint16_t control_point_count;
+            uint16_t patch_per_group;
+            uint32_t end_of_command;
+          };
+          auto [mapped_task_data, task_data_buffer, task_data_buffer_offset] =
+              queue_.AllocateArgumentBuffer(seq_id_, sizeof(TS_MARSHAL_TASK) * task_count);
+          auto tasks_data = (TS_MARSHAL_TASK *)mapped_task_data;
+          for (unsigned i = 0; i < task_count; i++) {
+            auto &task = data->ts_arg_marshal_tasks[i];
+            tasks_data[i].draw_args = task.draw_arguments_va;
+            tasks_data[i].dispatch_args_out = task.dispatch_arguments_va;
+            tasks_data[i].max_object_threadgroups = task.max_object_threadgroups;
+            tasks_data[i].control_point_count = task.control_point_count;
+            tasks_data[i].patch_per_group = task.patch_per_group;
+            tasks_data[i].end_of_command = 0;
+            encoder.useResource(task.draw_arguments, WMTResourceUsageRead, WMTRenderStageVertex);
+            encoder.useResource(task.dispatch_arguments_buffer, WMTResourceUsageWrite, WMTRenderStageVertex);
+          }
+          tasks_data[task_count - 1].end_of_command = 1;
+          emulated_cmd.MarshalTSDispatchArguments(encoder, task_data_buffer, task_data_buffer_offset);
+        }
         encoder.memoryBarrier(
             WMTBarrierScopeBuffers, WMTRenderStageVertex,
             WMTRenderStageVertex | WMTRenderStageMesh | WMTRenderStageObject
         );
+        encoder.encodeCommands(&data->cmd_head);
+        data->fence_update_vertex.forEach(
+            data->fence_update,
+            [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); },
+            [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStagePreRaster); }
+        );
+        encoder.endEncoding();
+        data->~RenderEncoderData();
+        break;
       }
-      encoder.encodeCommands(&data->cmd_head);
-      data->fence_update_vertex.forEach(
-          data->fence_update, // if a fence is updated at fragment, no need to update again pre-raster
-          [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); },
-          [&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStagePreRaster); }
+
+      auto &render_pass_info = batch_render_infos.emplace_back();
+      WMT::InitializeRenderPassInfo(render_pass_info);
+      for (unsigned i = 0; i < std::size(render_pass_info.colors); i++) {
+        auto &color_data = data->colors[i];
+        if (!color_data.attachment)
+          continue;
+        auto &color_info = render_pass_info.colors[i];
+        color_info.texture = color_data.attachment.texture();
+        color_info.load_action = color_data.load_action;
+        color_info.store_action = color_data.store_action;
+        color_info.level = color_data.level;
+        color_info.slice = color_data.slice;
+        color_info.depth_plane = color_data.depth_plane;
+        color_info.clear_color = color_data.clear_color;
+        color_info.resolve_texture = color_data.resolve_attachment.texture();
+        color_info.resolve_level = color_data.resolve_level;
+        color_info.resolve_slice = color_data.resolve_slice;
+        color_info.resolve_depth_plane = color_data.resolve_depth_plane;
+      }
+      if (data->depth.attachment) {
+        auto &depth_info = render_pass_info.depth;
+        auto &depth_data = data->depth;
+        depth_info.texture = depth_data.attachment.texture();
+        depth_info.load_action = depth_data.load_action;
+        depth_info.store_action = depth_data.store_action;
+        depth_info.level = depth_data.level;
+        depth_info.slice = depth_data.slice;
+        depth_info.depth_plane = depth_data.depth_plane;
+        depth_info.clear_depth = depth_data.clear_depth;
+      }
+      if (data->stencil.attachment) {
+        auto &stencil_info = render_pass_info.stencil;
+        auto &stencil_data = data->stencil;
+        stencil_info.texture = stencil_data.attachment.texture();
+        stencil_info.load_action = stencil_data.load_action;
+        stencil_info.store_action = stencil_data.store_action;
+        stencil_info.level = stencil_data.level;
+        stencil_info.slice = stencil_data.slice;
+        stencil_info.depth_plane = stencil_data.depth_plane;
+        stencil_info.clear_stencil = stencil_data.clear_stencil;
+      }
+      render_pass_info.default_raster_sample_count = data->default_raster_sample_count;
+      render_pass_info.render_target_array_length = data->render_target_array_length;
+      render_pass_info.render_target_width = data->render_target_width;
+      render_pass_info.render_target_height = data->render_target_height;
+      if (data->use_visibility_result) {
+        assert(readbacks.visibility);
+        render_pass_info.visibility_buffer = readbacks.visibility->visibility_result_heap;
+      }
+
+      // Prepend argument-buffer bindings directly onto the render command stream to avoid per-binding unix calls.
+      auto gpu_buffer_ = data->allocated_argbuf;
+      wmtcmd_base *preamble_head = nullptr;
+      wmtcmd_base *preamble_tail = nullptr;
+      auto append_render_bind = [&](WMTRenderCommandType cmd_type, uint8_t index) {
+        auto *node = reinterpret_cast<wmtcmd_render_setbuffer *>(
+            allocate_cpu_heap(sizeof(wmtcmd_render_setbuffer), alignof(wmtcmd_render_setbuffer))
+        );
+        node->type = cmd_type;
+        node->next.set(nullptr);
+        node->buffer = gpu_buffer_;
+        node->offset = 0;
+        node->index = index;
+        if (!preamble_head) {
+          preamble_head = reinterpret_cast<wmtcmd_base *>(node);
+          preamble_tail = preamble_head;
+        } else {
+          preamble_tail->next.set(node);
+          preamble_tail = reinterpret_cast<wmtcmd_base *>(node);
+        }
+      };
+      append_render_bind(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+      append_render_bind(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+      append_render_bind(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+      if (data->use_emulated_so)
+        append_render_bind(WMTRenderCommandSetVertexBuffer, SM50_BINDING_INDEX_STREAM_OUTPUT0);
+      append_render_bind(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+      append_render_bind(WMTRenderCommandSetFragmentBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+      if (data->use_geometry || data->use_tessellation) {
+        append_render_bind(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_VERTEX_BUFFER);
+        append_render_bind(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_DRAW_ARGUMENTS);
+        if (data->use_tessellation) {
+          append_render_bind(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER2);
+          append_render_bind(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE2);
+        }
+        append_render_bind(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+        append_render_bind(WMTRenderCommandSetObjectBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+        append_render_bind(WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_CONSTANT_BUFFER);
+        append_render_bind(WMTRenderCommandSetMeshBuffer, SM50_BINDING_INDEX_ARGUMENT_TABLE);
+      }
+      preamble_tail->next.set(data->cmd_head.next.get());
+
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach(
+          data->fence_wait_vertex,
+          [&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStagePreRaster}); },
+          [&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment}); }
       );
-      encoder.endEncoding();
-      data->~RenderEncoderData();
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
+
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update_vertex.forEach(
+          data->fence_update,
+          [&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment}); },
+          [&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStagePreRaster}); }
+      );
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
+
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeRender;
+      item.label_id = WMTPassLabelNone;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.render.render_pass_info.set((const void *)(uintptr_t)(batch_render_infos.size() - 1));
+      item.u.render.cmd_head.set(preamble_head);
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::Compute: {
       auto data = static_cast<ComputeEncoderData *>(current);
-      auto encoder = cmdbuf.computeCommandEncoder(true);
-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
-      struct wmtcmd_compute_setbuffer setcmd;
-      setcmd.type = WMTComputeCommandSetBuffer;
-      setcmd.next.set(nullptr);
-      setcmd.buffer = data->allocated_argbuf;
-      setcmd.offset = 0;
-      setcmd.index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
-      encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
-      setcmd.index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
-      encoder.encodeCommands((const wmtcmd_compute_nop *)&setcmd);
-      encoder.encodeCommands(&data->cmd_head);
-      data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
-      encoder.endEncoding();
-      data->~ComputeEncoderData();
+      auto *bind_cb = reinterpret_cast<wmtcmd_compute_setbuffer *>(
+          allocate_cpu_heap(sizeof(wmtcmd_compute_setbuffer), alignof(wmtcmd_compute_setbuffer))
+      );
+      auto *bind_at = reinterpret_cast<wmtcmd_compute_setbuffer *>(
+          allocate_cpu_heap(sizeof(wmtcmd_compute_setbuffer), alignof(wmtcmd_compute_setbuffer))
+      );
+      bind_cb->type = WMTComputeCommandSetBuffer;
+      bind_cb->buffer = data->allocated_argbuf;
+      bind_cb->offset = 0;
+      bind_cb->index = SM50_BINDING_INDEX_CONSTANT_BUFFER;
+      bind_cb->next.set(bind_at);
+
+      bind_at->type = WMTComputeCommandSetBuffer;
+      bind_at->buffer = data->allocated_argbuf;
+      bind_at->offset = 0;
+      bind_at->index = SM50_BINDING_INDEX_ARGUMENT_TABLE;
+      bind_at->next.set(data->cmd_head.next.get());
+
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
+
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
+
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeCompute;
+      item.label_id = WMTPassLabelNone;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.compute.cmd_head.set(bind_cb);
+      item.u.compute.concurrent = 1;
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::Blit: {
       auto data = static_cast<BlitEncoderData *>(current);
-      auto encoder = cmdbuf.blitCommandEncoder();
-      data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id]); });
-      encoder.encodeCommands(&data->cmd_head);
-      data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id]); });
-      encoder.endEncoding();
-      data->~BlitEncoderData();
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
+
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
+
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeBlit;
+      item.label_id = WMTPassLabelNone;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.blit.cmd_head.set(&data->cmd_head);
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::Present: {
       auto data = static_cast<PresentData *>(current);
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) {
+        batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment});
+      });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
+
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) {
+        batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment});
+      });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
+
+      WMTPassBatchItem item{};
+      data->presenter->fillPresentBatchItem(item, data->backbuffer, &data->metadata, data->after);
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       auto t0 = clock::now();
-      auto drawable = data->presenter->encodeCommands(
-          cmdbuf, data->backbuffer, data->metadata,
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-          },
-          [&](WMT::RenderCommandEncoder encoder) {
-            data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-          }
-      );
+      flush_batch();
       auto t1 = clock::now();
       currentFrameStatistics().drawable_blocking_interval += (t1 - t0);
-      if (data->after > 0)
-        cmdbuf.presentDrawableAfterMinimumDuration(drawable, data->after);
-      else
-        cmdbuf.presentDrawable(drawable);
-      data->~PresentData();
       break;
     }
     case EncoderType::Clear: {
       auto data = static_cast<ClearEncoderData *>(current);
-      {
-        WMTRenderPassInfo info;
-        WMT::InitializeRenderPassInfo(info);
-        if (data->clear_dsv) {
-          if (data->clear_dsv & 1) {
-            info.depth.clear_depth = data->depth_stencil.first;
-            info.depth.texture = data->attachment.texture();
-            info.depth.load_action = WMTLoadActionClear;
-            info.depth.store_action = WMTStoreActionStore;
-          }
-          if (data->clear_dsv & 2) {
-            info.stencil.clear_stencil = data->depth_stencil.second;
-            info.stencil.texture = data->attachment.texture();
-            info.stencil.load_action = WMTLoadActionClear;
-            info.stencil.store_action = WMTStoreActionStore;
-          }
-          info.render_target_width = data->width;
-          info.render_target_height = data->height;
-        } else {
-          info.colors[0].clear_color = data->color;
-          info.colors[0].texture = data->attachment.texture();
-          info.colors[0].load_action = WMTLoadActionClear;
-          info.colors[0].store_action = WMTStoreActionStore;
+      auto &info = batch_render_infos.emplace_back();
+      WMT::InitializeRenderPassInfo(info);
+      if (data->clear_dsv) {
+        if (data->clear_dsv & 1) {
+          info.depth.clear_depth = data->depth_stencil.first;
+          info.depth.texture = data->attachment.texture();
+          info.depth.load_action = WMTLoadActionClear;
+          info.depth.store_action = WMTStoreActionStore;
         }
-        info.render_target_array_length = data->array_length;
-        auto encoder = cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ClearPass", WMTUTF8StringEncoding));
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-        encoder.endEncoding();
+        if (data->clear_dsv & 2) {
+          info.stencil.clear_stencil = data->depth_stencil.second;
+          info.stencil.texture = data->attachment.texture();
+          info.stencil.load_action = WMTLoadActionClear;
+          info.stencil.store_action = WMTStoreActionStore;
+        }
+        info.render_target_width = data->width;
+        info.render_target_height = data->height;
+      } else {
+        info.colors[0].clear_color = data->color;
+        info.colors[0].texture = data->attachment.texture();
+        info.colors[0].load_action = WMTLoadActionClear;
+        info.colors[0].store_action = WMTStoreActionStore;
       }
-      data->~ClearEncoderData();
+      info.render_target_array_length = data->array_length;
+
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) {
+        batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment});
+      });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
+
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) {
+        batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment});
+      });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
+
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeRender;
+      item.label_id = WMTPassLabelClear;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.render.render_pass_info.set((const void *)(uintptr_t)(batch_render_infos.size() - 1));
+      item.u.render.cmd_head.set(nullptr);
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::Resolve: {
       auto data = static_cast<ResolveEncoderData *>(current);
-      {
-        WMTRenderPassInfo info;
-        WMT::InitializeRenderPassInfo(info);
-        info.colors[0].texture = data->src.texture();
-        info.colors[0].load_action = WMTLoadActionLoad;
-        info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
-        info.colors[0].resolve_texture = data->dst.texture();
+      auto &info = batch_render_infos.emplace_back();
+      WMT::InitializeRenderPassInfo(info);
+      info.colors[0].texture = data->src.texture();
+      info.colors[0].load_action = WMTLoadActionLoad;
+      info.colors[0].store_action = WMTStoreActionStoreAndMultisampleResolve;
+      info.colors[0].resolve_texture = data->dst.texture();
 
-        auto encoder = cmdbuf.renderCommandEncoder(info);
-        encoder.setLabel(WMT::String::string("ResolvePass", WMTUTF8StringEncoding));
-        data->fence_wait.forEach([&](auto id) { encoder.waitForFence(fence_pool_[id], WMTRenderStageFragment); });
-        data->fence_update.forEach([&](auto id) { encoder.updateFence(fence_pool_[id], WMTRenderStageFragment); });
-        encoder.endEncoding();
-      }
-      data->~ResolveEncoderData();
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) {
+        batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment});
+      });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
+
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) {
+        batch_fence_ops.push_back({fence_pool_[id].handle, WMTRenderStageFragment});
+      });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
+
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeRender;
+      item.label_id = WMTPassLabelResolve;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.render.render_pass_info.set((const void *)(uintptr_t)(batch_render_infos.size() - 1));
+      item.u.render.cmd_head.set(nullptr);
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::SpatialUpscale: {
       auto data = static_cast<SpatialUpscaleData *>(current);
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
 
-      auto begin_scaler = cmdbuf.blitCommandEncoder();
-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
-      begin_scaler.endEncoding();
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
 
-      cmdbuf.encodeSpatialScale(data->scaler->scaler(), data->backbuffer, data->upscaled, data->scaler->fence());
-
-      auto end_scaler = cmdbuf.blitCommandEncoder();
-      end_scaler.waitForFence(data->scaler->fence());
-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
-      end_scaler.endEncoding();
-
-      data->~SpatialUpscaleData();
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeSpatialScale;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.spatial_scale.scaler = data->scaler->scaler();
+      item.u.spatial_scale.color = data->backbuffer;
+      item.u.spatial_scale.output = data->upscaled;
+      item.u.spatial_scale.fence = data->scaler->fence();
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::SignalEvent: {
       auto data = static_cast<SignalEventData *>(current);
-      cmdbuf.encodeSignalEvent(data->event, data->value);
-      data->~SignalEventData();
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeSignalEvent;
+      item.u.event_op.event = data->event;
+      item.u.event_op.value = data->value;
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::WaitForEvent: {
       auto data = static_cast<WaitForEventData *>(current);
-      cmdbuf.encodeWaitForEvent(data->event, data->value);
-      data->~WaitForEventData();
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeWaitForEvent;
+      item.u.event_op.event = data->event;
+      item.u.event_op.value = data->value;
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::TemporalUpscale: {
       auto data = static_cast<TemporalUpscaleData *>(current);
+      size_t wait_start = batch_fence_ops.size();
+      data->fence_wait.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t wait_count = (uint32_t)(batch_fence_ops.size() - wait_start);
 
-      auto begin_scaler = cmdbuf.blitCommandEncoder();
-      begin_scaler.setLabel(WMT::String::string("BeginScaler", WMTUTF8StringEncoding));
-      data->fence_wait.forEach([&](auto id) { begin_scaler.waitForFence(fence_pool_[id]); });
-      begin_scaler.updateFence(data->scaler->fence());
-      begin_scaler.endEncoding();
+      size_t update_start = batch_fence_ops.size();
+      data->fence_update.forEach([&](auto id) { batch_fence_ops.push_back({fence_pool_[id].handle, 0}); });
+      uint32_t update_count = (uint32_t)(batch_fence_ops.size() - update_start);
 
-      cmdbuf.encodeTemporalScale(
-          data->scaler->scaler(), data->input, data->output, data->depth, data->motion_vector, data->exposure,
-          data->scaler->fence(), data->props
-      );
-
-      auto end_scaler = cmdbuf.blitCommandEncoder();
-      end_scaler.waitForFence(data->scaler->fence());
-      end_scaler.setLabel(WMT::String::string("EndScaler", WMTUTF8StringEncoding));
-      data->fence_update.forEach([&](auto id) { end_scaler.updateFence(fence_pool_[id]); });
-      end_scaler.endEncoding();
-      data->~TemporalUpscaleData();
+      WMTPassBatchItem item{};
+      item.type = WMTPassBatchTypeTemporalScale;
+      item.wait_fences.set((const void *)(uintptr_t)wait_start);
+      item.wait_fence_count = wait_count;
+      item.update_fences.set((const void *)(uintptr_t)update_start);
+      item.update_fence_count = update_count;
+      item.u.temporal_scale.scaler = data->scaler->scaler();
+      item.u.temporal_scale.color = data->input;
+      item.u.temporal_scale.output = data->output;
+      item.u.temporal_scale.depth = data->depth;
+      item.u.temporal_scale.motion = data->motion_vector;
+      item.u.temporal_scale.exposure = data->exposure;
+      item.u.temporal_scale.fence = data->scaler->fence();
+      item.u.temporal_scale.props.set(&data->props);
+      batch_items.push_back(item);
+      deferred_destroy.push_back(current);
       break;
     }
     case EncoderType::SampleTimestamp: {
+      flush_batch();
       auto data = static_cast<SampleTimestampData *>(current);
       if (auto readback = readbacks.timestamp.get(); readback->sampleBuffer()) {
-
-        /**
-        Since Metal driver may change the execution order of encoders, implement a "barrier" to prevent that
-        FIXME: Not an elegant implementation, should get rid of it when fence-based synchronization is done
-        */
         barrierOnQueue(cmdbuf);
-
         WMTSampleBufferAttachmentInfo sample_buffer_info{};
         sample_buffer_info.sample_buffer = readback->sampleBuffer();
         sample_buffer_info.start_of_encoder_sample_index = data->readback_index;
@@ -1231,10 +1501,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
         auto encoder = cmdbuf.blitCommandEncoderWithSampleBuffers(&sample_buffer_info, 1);
         encoder.setLabel(WMT::String::string("SampleTimestamp", WMTUTF8StringEncoding));
         {
-          /**
-          `sampleBufferAttachments` does not work when the blit encoder is empty, just do something
-          FIXME: potential perf overhead? 
-          */
           struct wmtcmd_blit_fillbuffer fill;
           fill.next.set(nullptr);
           fill.type = WMTBlitCommandFillBuffer;
@@ -1245,9 +1511,6 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
           MTLBlitCommandEncoder_encodeCommands(encoder, (const struct wmtcmd_base *)&fill);
         }
         encoder.endEncoding();
-
-      } else {
-        // Use timestamp from command buffer's `gpuEndTime`
       }
       data->~SampleTimestampData();
       break;
@@ -1257,11 +1520,17 @@ ArgumentEncodingContext::flushCommands(WMT::CommandBuffer cmdbuf, uint64_t seqId
     }
     encoder_index--;
   }
+  {
+    WMTPassBatchItem sig{};
+    sig.type = WMTPassBatchTypeSignalEvent;
+    sig.u.event_op.event = queue_.event;
+    sig.u.event_op.value = event_seq_id;
+    batch_items.push_back(sig);
+    flush_batch();
+  }
   encoder_head.next = nullptr;
   encoder_last = &encoder_head;
   encoder_count_ = 0;
-
-  cmdbuf.encodeSignalEvent(queue_.event, event_seq_id);
 
   for (size_t i = cpu_buffer_chunks_.size() - 1; i > current_buffer_chunk_; i--) {
     if (++cpu_buffer_chunks_[i].underused_times > kEncodingContextCPUHeapLifetime) {

@@ -48,7 +48,7 @@ ImmediateContextBase::AllocateCommandData(size_t n) {
 }
 
 template <>
-std::tuple<WMT::Buffer, uint64_t>
+std::tuple<WMT::Buffer, uint64_t, void *>
 ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
 }
@@ -156,16 +156,23 @@ public:
         return E_INVALIDARG;
       case D3D11_MAP_WRITE_DISCARD: {
         if (bind_flag & D3D11_BIND_VERTEX_BUFFER) {
-          state_.InputAssembler.VertexBuffers.set_dirty();
+          for (auto [slot, entry] : state_.InputAssembler.VertexBuffers) {
+            if (entry.RawPointer == pResource || (entry.Buffer && entry.Buffer->buffer() == dynamic->buffer))
+              state_.InputAssembler.VertexBuffers.set_dirty(slot);
+          }
         }
         if (bind_flag & D3D11_BIND_CONSTANT_BUFFER) {
           for (auto &stage : state_.ShaderStages) {
-            stage.ConstantBuffers.set_dirty();
+            for (auto [slot, entry] : stage.ConstantBuffers) {
+              if (entry.RawPointer == pResource || (entry.Buffer && entry.Buffer->buffer() == dynamic->buffer))
+                stage.ConstantBuffers.set_dirty(slot);
+            }
           }
         }
         if (bind_flag & D3D11_BIND_SHADER_RESOURCE) {
           for (auto &stage : state_.ShaderStages) {
-            stage.SRVs.set_dirty();
+            if (stage.SRVs.any_bound())
+              stage.SRVs.set_dirty();
           }
         }
 

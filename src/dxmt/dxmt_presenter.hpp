@@ -12,6 +12,7 @@ struct DXMTPresentMetadata {
   float edr_scale;
   float max_content_luminance;
   float max_display_luminance;
+  float sharpness;
 };
 
 constexpr uint32_t DXMT_GAMMA_CP_COUNT = 1024;
@@ -71,6 +72,11 @@ public:
       std::function<void(WMT::RenderCommandEncoder)> &&update_fences
   );
 
+  void fillPresentBatchItem(
+      WMTPassBatchItem &item, WMT::Texture backbuffer, const DXMTPresentMetadata *metadata_ptr, double present_after,
+      uint64_t backbuffer_width = 0, uint64_t backbuffer_height = 0
+  );
+
 private:
   void buildRenderPipelineState(bool is_pq, bool with_hdr_metadata, bool is_ms, bool gamma_enable);
 
@@ -95,5 +101,6 @@ private:
   std::atomic_flag pso_valid = 0;
   uint64_t frame_requested_ = 0;
   CpuFence frame_presented_ = 0;
+  float sharpness_ = 0.0f;
 };
 } // namespace dxmt

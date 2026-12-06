@@ -30,6 +30,7 @@
 #include "dxmt_fence.hpp"
 #include "dxmt_format.hpp"
 #include "dxmt_presenter.hpp"
+#include "dxmt_scaler.hpp"
 #include "dxmt_texture.hpp"
 #include "log/log.hpp"
 #include "sha1/sha1_util.hpp"
@@ -65,6 +66,11 @@ public:
 class MTLD3D12CommandQueue : public ID3D12CommandQueue {
 public:
   virtual HRESULT Present(Presenter *presenter, ID3D12Resource *backbuffer, HANDLE hLantecyWaitable, double after) = 0;
+  virtual HRESULT PresentWithSpatialScale(
+      Presenter *presenter, SpatialScaler *scaler, ID3D12Resource *backbuffer, ID3D12Resource *upscaled_backbuffer,
+      HANDLE hLantecyWaitable, double after
+  ) = 0;
+  virtual void WaitForIdle() = 0;
   // Encodes a closed command list ahead of ExecuteCommandLists.
   virtual void PreEncode(MTLD3D12GraphicsCommandList *pCommandList) = 0;
 };
@@ -209,6 +215,8 @@ public:
 
   virtual WMT::ResidencySet GetGlobalResidencySet() = 0;
 
+  virtual void FlushResidencySet() = 0;
+
   virtual HRESULT RegisterResidency(WMT::Allocation allocation) = 0;
 
   virtual HRESULT UnregisterResidency(WMT::Allocation allocation) = 0;
@@ -236,6 +244,8 @@ public:
   virtual WMT::Reference<WMT::Function> LookupCachedFunction(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1) = 0;
 
   virtual void StoreCachedFunction(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1, WMT::Function func) = 0;
+
+  virtual Rc<TemporalScaler> GetOrCreateTemporalScaler(const WMTFXTemporalScalerInfo &info) = 0;
 
   EventListener event_listener;
 

@@ -18,6 +18,7 @@
 
 #pragma once
 
+#include "dxmt_scaler.hpp"
 #include "dxmt_texture.hpp"
 #include <cstdint>
 
@@ -45,6 +46,7 @@ enum class EncoderType {
   Blit,
   Compute,
   Resolve,
+  TemporalUpscale,
 };
 
 struct EncoderData {
@@ -136,6 +138,17 @@ struct ComputeEncoderData : EncoderData {
 struct ResolveEncoderData : EncoderData {
   TextureViewRef src;
   TextureViewRef dst;
+};
+
+struct TemporalUpscaleEncoderData : EncoderData {
+  Rc<TemporalScaler> scaler;
+  TextureViewRef input;
+  TextureViewRef output;
+  TextureViewRef depth;
+  TextureViewRef motion_vector;
+  TextureViewRef exposure;
+  TextureViewRef reactive;
+  WMTFXTemporalScalerProps props;
 };
 
 }; // namespace dxmt

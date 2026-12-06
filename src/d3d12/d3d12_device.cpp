@@ -17,6 +17,7 @@
  */
 
 #include "d3d12_device.hpp"
+#include "d3d12_interfaces.hpp"
 #include "d3d12_device_child.hpp"
 #include "d3d12_pipeline.hpp"
 #include "Metal.hpp"
@@ -298,6 +299,9 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
 
   dxmt::mutex residency_lock_;
   WMT::Reference<WMT::ResidencySet> residency_set_;
+  std::vector<obj_handle_t> pending_residency_adds_;
+  std::vector<obj_handle_t> pending_residency_removes_;
+  std::atomic<bool> residency_dirty_{false};
   std::map<uint64_t, BufferAllocation *> interval_map_;
 
   InternalCommandLibrary command_library;
@@ -314,13 +318,58 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   dxmt::mutex func_cache_mutex_;
   std::unordered_map<D3D12FunctionCacheKey, WMT::Reference<WMT::Function>, D3D12FunctionCacheKeyHash> func_cache_;
 
+  struct CachedTemporalScalerEntry {
+    WMTFXTemporalScalerInfo info;
+    Rc<TemporalScaler> scaler;
+  };
+  dxmt::mutex temporal_scaler_mutex_;
+  std::vector<CachedTemporalScalerEntry> temporal_scaler_cache_;
+
+  class DeviceExtImpl final : public IMTLD3D12DeviceExt {
+    MTLD3D12DeviceImpl *parent_;
+
+  public:
+    DeviceExtImpl(MTLD3D12DeviceImpl *parent) : parent_(parent) {}
+
+    HRESULT STDMETHODCALLTYPE
+    QueryInterface(REFIID riid, void **ppvObject) override {
+      return parent_->QueryInterface(riid, ppvObject);
+    }
+
+    ULONG STDMETHODCALLTYPE
+    AddRef() override {
+      return parent_->AddRef();
+    }
+
+    ULONG STDMETHODCALLTYPE
+    Release() override {
+      return parent_->Release();
+    }
+
+    HRESULT STDMETHODCALLTYPE
+    CheckFeatureSupport(UINT Feature, void *pFeatureSupportData, UINT FeatureSupportDataSize) override {
+      if (!pFeatureSupportData)
+        return E_INVALIDARG;
+      if (Feature == 0) { // MTL_FEATURE_METALFX_TEMPORAL_SCALER
+        if (FeatureSupportDataSize != sizeof(BOOL))
+          return E_INVALIDARG;
+        *reinterpret_cast<BOOL *>(pFeatureSupportData) = parent_->GetMTLDevice().supportsFXTemporalScaler();
+        return S_OK;
+      }
+      return E_INVALIDARG;
+    }
+  };
+  DeviceExtImpl device_ext_{this};
+
   // Declared last so worker threads join before caches, binary_archive_, and adapter_ are destroyed.
   task_scheduler<D3D12PipelineWork *> pipeline_scheduler_;
 
 public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter) : adapter_(adapter), command_library(adapter_->GetMTLDevice()) {}
 
-  ~MTLD3D12DeviceImpl() {}
+  ~MTLD3D12DeviceImpl() {
+    FlushResidencySet();
+  }
 
   HRESULT
   Initialize() {
@@ -429,6 +478,25 @@ public:
     func_cache_.emplace(key, WMT::Reference<WMT::Function>(func));
   }
 
+  Rc<TemporalScaler>
+  GetOrCreateTemporalScaler(const WMTFXTemporalScalerInfo &info) override {
+    std::lock_guard<dxmt::mutex> lock(temporal_scaler_mutex_);
+    for (auto &entry : temporal_scaler_cache_) {
+      if (entry.info.color_format == info.color_format && entry.info.output_format == info.output_format &&
+          entry.info.depth_format == info.depth_format && entry.info.motion_format == info.motion_format &&
+          entry.info.input_width == info.input_width && entry.info.input_height == info.input_height &&
+          entry.info.output_width == info.output_width && entry.info.output_height == info.output_height &&
+          entry.info.auto_exposure == info.auto_exposure &&
+          entry.info.reactive_mask_enabled == info.reactive_mask_enabled &&
+          entry.info.reactive_mask_format == info.reactive_mask_format) {
+        return entry.scaler;
+      }
+    }
+    Rc<TemporalScaler> scaler = new TemporalScaler(GetMTLDevice(), info);
+    temporal_scaler_cache_.push_back({info, scaler});
+    return scaler;
+  }
+
   WMT::Device
   GetMTLDevice() {
     return adapter_->GetMTLDevice();
@@ -462,6 +530,12 @@ public:
         riid == __uuidof(ID3D12Device4) || riid == __uuidof(ID3D12Device5) || riid == __uuidof(ID3D12Device6) ||
         riid == __uuidof(ID3D12Device7) || riid == __uuidof(ID3D12Device8)) {
       *ppvObject = ref(this);
+      return S_OK;
+    }
+
+    if (riid == __uuidof(IMTLD3D12DeviceExt)) {
+      AddRef();
+      *ppvObject = &device_ext_;
       return S_OK;
     }
 
@@ -1743,19 +1817,63 @@ public:
     return residency_set_;
   };
 
+  void
+  FlushResidencySet() override {
+    if (likely(!residency_dirty_.load(std::memory_order_acquire)))
+      return;
+    std::unique_lock<dxmt::mutex> lock(residency_lock_);
+    if (pending_residency_adds_.empty() && pending_residency_removes_.empty()) {
+      residency_dirty_.store(false, std::memory_order_release);
+      return;
+    }
+    if (residency_set_) {
+      residency_set_.applyBatch(
+          pending_residency_adds_.data(), pending_residency_adds_.size(), pending_residency_removes_.data(),
+          pending_residency_removes_.size(), true, true
+      );
+    } else if (!pending_residency_removes_.empty()) {
+      NSObject_releaseBatch(pending_residency_removes_.data(), pending_residency_removes_.size());
+    }
+    pending_residency_adds_.clear();
+    pending_residency_removes_.clear();
+    residency_dirty_.store(false, std::memory_order_release);
+  }
+
+  void
+  QueueResidencyAddLocked(obj_handle_t handle) {
+    if (handle == NULL_OBJECT_HANDLE)
+      return;
+    pending_residency_adds_.push_back(handle);
+    residency_dirty_.store(true, std::memory_order_release);
+  }
+
+  void
+  QueueResidencyRemoveLocked(obj_handle_t handle) {
+    if (handle == NULL_OBJECT_HANDLE)
+      return;
+    for (size_t i = pending_residency_adds_.size(); i-- > 0;) {
+      if (pending_residency_adds_[i] == handle) {
+        pending_residency_adds_[i] = pending_residency_adds_.back();
+        pending_residency_adds_.pop_back();
+        return;
+      }
+    }
+    NSObject_retain(handle);
+    pending_residency_removes_.push_back(handle);
+    residency_dirty_.store(true, std::memory_order_release);
+  }
+
   HRESULT
   RegisterResidency(WMT::Allocation allocation) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
-    residency_set_.addAllocations(&allocation, 1);
-    residency_set_.commit();
+    QueueResidencyAddLocked(allocation.handle);
     return S_OK;
   }
 
   HRESULT
   UnregisterResidency(WMT::Allocation allocation) {
     std::unique_lock<dxmt::mutex> lock(residency_lock_);
-    residency_set_.removeAllocations(&allocation, 1);
-    residency_set_.commit();
+    QueueResidencyRemoveLocked(allocation.handle);
     return S_OK;
   }
 
@@ -1765,9 +1883,7 @@ public:
     interval_map_.emplace(allocation->gpuAddress(), allocation);
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
-    auto buffer = allocation->buffer();
-    residency_set_.addAllocations(&buffer, 1);
-    residency_set_.commit();
+    QueueResidencyAddLocked(allocation->buffer().handle);
     return S_OK;
   }
 
@@ -1777,9 +1893,7 @@ public:
     interval_map_.erase(allocation->gpuAddress());
     if (allocation->flags().test(BufferAllocationFlag::AllocatedOnHeap))
       return S_OK;
-    auto buffer = allocation->buffer();
-    residency_set_.removeAllocations(&buffer, 1);
-    residency_set_.commit();
+    QueueResidencyRemoveLocked(allocation->buffer().handle);
     return S_OK;
   }
 
