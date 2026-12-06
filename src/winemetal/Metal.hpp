@@ -171,6 +171,10 @@ public:
 
 class DispatchData : public Object {
 public:
+  uint64_t
+  copyBytes(void *dst, uint64_t dst_size) const {
+    return DispatchData_copyBytes(handle, dst, dst_size);
+  }
 };
 
 class Event : public Object {

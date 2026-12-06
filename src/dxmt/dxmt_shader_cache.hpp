@@ -2,6 +2,10 @@
 #include "Metal.hpp"
 #include "thread.hpp"
 #include "airconv_public.h"
+#include <cstdint>
+#include <deque>
+#include <string>
+#include <unordered_map>
 
 namespace dxmt {
 
@@ -40,6 +44,7 @@ public:
   };
 
   static ShaderCache &getInstance(WMTMetalVersion version);
+  static ShaderCache &getNamedInstance(const std::string &db_filename, uint64_t cache_version);
 
   LockProtected<WMT::CacheWriter>
   getWriter() {
@@ -55,15 +60,38 @@ public:
     return {scache_reader_mutex_, scache_reader_};
   }
 
+  WMT::Reference<WMT::DispatchData> get(const void *key, size_t key_len);
+  void set(const void *key, size_t key_len, WMT::DispatchData value);
+
+  template <typename K>
+  WMT::Reference<WMT::DispatchData>
+  get(const K &key) {
+    return get(reinterpret_cast<const void *>(&key), sizeof(key));
+  }
+
+  template <typename K>
+  void
+  set(const K &key, WMT::DispatchData value) {
+    set(reinterpret_cast<const void *>(&key), sizeof(key), value);
+  }
+
   ShaderCache(WMTMetalVersion metal_version);
+  ShaderCache(const std::string &db_filename, uint64_t cache_version);
   ShaderCache(const ShaderCache &copy) = delete;
 
 private:
+  void initWithFilename(const std::string &db_filename, uint64_t cache_version);
+
   WMT::Reference<WMT::CacheWriter> scache_writer_;
   dxmt::mutex scache_writer_mutex_;
 
   WMT::Reference<WMT::CacheReader> scache_reader_;
   dxmt::mutex scache_reader_mutex_;
+
+  static constexpr size_t kMaxRecentEntries = 512;
+  dxmt::mutex recent_mutex_;
+  std::unordered_map<std::string, WMT::Reference<WMT::DispatchData>> recent_writes_;
+  std::deque<std::string> recent_order_;
 };
 
 } // namespace dxmt

@@ -146,21 +146,25 @@ public:
   NOTE: the current thread is blocked if it's not ready
    */
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGraphicsPipeline) = 0;
 };
 
 class MTLCompiledComputePipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_COMPUTE_PIPELINE *pComputePipeline) = 0;
 };
 
 class MTLCompiledGeometryPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_GRAPHICS_PIPELINE *pGeometryPipeline) = 0;
 };
 
 class MTLCompiledTessellationMeshPipeline : public ThreadpoolWork {
 public:
   virtual void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
+  virtual bool TryGetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pTessellationPipeline) = 0;
 };
 
 std::unique_ptr<MTLCompiledGraphicsPipeline>

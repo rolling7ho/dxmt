@@ -22,8 +22,10 @@
 #include "d3d11_device.hpp"
 #include "d3d11_pipeline.hpp"
 #include "d3d11_shader.hpp"
+#include "dxmt_pipeline_stats.hpp"
 #include "log/log.hpp"
 #include "thread.hpp"
+#include <chrono>
 
 namespace dxmt {
 
@@ -91,14 +93,31 @@ public:
   }
 
   void GetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
-    ready_.wait(false, std::memory_order_acquire);
+    if (!ready_.load(std::memory_order_acquire)) {
+      auto t0 = std::chrono::steady_clock::now();
+      ready_.wait(false, std::memory_order_acquire);
+      auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0
+      )
+                    .count();
+      PipelineStats::getInstance().recordStall(us);
+    }
     *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
                   hull_reflection.ThreadsPerPatch};
   }
 
+  bool TryGetPipeline(MTL_COMPILED_TESSELLATION_MESH_PIPELINE *pPipeline) final {
+    if (!ready_.load(std::memory_order_acquire))
+      return false;
+    *pPipeline = {state_rasterization_, hull_reflection.NumOutputElement,
+                  hull_reflection.ThreadsPerPatch};
+    return true;
+  }
+
   ThreadpoolWork *RunThreadpoolWork() {
 
-    WMT::Reference<WMT::Error> err;
+    auto pool = WMT::MakeAutoreleasePool();
+    WMT::Error err;
     MTL_COMPILED_SHADER vhs, ds, ps;
 
     if (!VertexHullShader->GetShader(&vhs)) {
@@ -171,10 +190,13 @@ public:
     // FIXME: might be different on AMD GPU, if it's ever supported
     info.object_tgsize_is_multiple_of_sgwidth = true;
 
-    {
+    if (!device_->GetMTLDevice().supportsFamily(WMTGPUFamilyApple7)) {
       std::lock_guard<dxmt::mutex> lock(ts_global_mutex);
       state_rasterization_ =
-          device_->GetMTLDevice().newRenderPipelineState(info, err);
+          device_->GetDXMTDevice().binaryArchive().createMeshRenderPipeline(device_->GetMTLDevice(), info, err);
+    } else {
+      state_rasterization_ =
+          device_->GetDXMTDevice().binaryArchive().createMeshRenderPipeline(device_->GetMTLDevice(), info, err);
     }
     if (state_rasterization_ == nullptr) {
       ERR("Failed to create tessellation raster PSO: ",

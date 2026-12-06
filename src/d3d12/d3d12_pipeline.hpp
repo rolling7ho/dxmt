@@ -18,12 +18,13 @@
 
 #pragma once
 #include "airconv_public.h"
-#include "util_env.hpp"
+#include "dxmt_pipeline_stats.hpp"
 #include "dxmt_shader_cache.hpp"
 #include "sha1/sha1_util.hpp"
+#include "util_env.hpp"
 #include <cstdint>
-#include <cstring>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace dxmt {
@@ -53,13 +54,100 @@ DumpFailedShader(const char *stage, const void *bytecode, size_t length, const v
     write("rootsig", rootsig, rootsig_length);
 }
 
+/* Maps a raw Metal pixel format value (ORIGINAL_FORMAT) to the 4-state
+ * RegisterComponentType equivalence class inspected by airconv
+ * (dxbc_converter.cpp:component_type_from_pixel_format). */
+inline uint8_t
+CanonicalPixelFormatComponentType(uint32_t mtl_pixel_format) {
+  // Matches air::MTLPixelFormat values from MTLPixelFormat.
+  switch (mtl_pixel_format) {
+  // Sint -> 2
+  case 14:  // R8Sint
+  case 24:  // R16Sint
+  case 34:  // RG8Sint
+  case 54:  // R32Sint
+  case 64:  // RG16Sint
+  case 74:  // RGBA8Sint
+  case 104: // RG32Sint
+  case 114: // RGBA16Sint
+  case 124: // RGBA32Sint
+    return 2;
+  // Uint -> 3
+  case 13:  // R8Uint
+  case 23:  // R16Uint
+  case 33:  // RG8Uint
+  case 53:  // R32Uint
+  case 63:  // RG16Uint
+  case 73:  // RGBA8Uint
+  case 91:  // RGB10A2Uint
+  case 103: // RG32Uint
+  case 113: // RGBA16Uint
+  case 123: // RGBA32Uint
+    return 3;
+  // Float / Unorm / Snorm -> 1
+  case 1:   // A8Unorm
+  case 10:  // R8Unorm
+  case 11:  // R8Unorm_sRGB
+  case 12:  // R8Snorm
+  case 20:  // R16Unorm
+  case 22:  // R16Snorm
+  case 25:  // R16Float
+  case 30:  // RG8Unorm
+  case 31:  // RG8Unorm_sRGB
+  case 32:  // RG8Snorm
+  case 40:  // B5G6R5Unorm
+  case 41:  // A1BGR5Unorm
+  case 42:  // ABGR4Unorm
+  case 43:  // BGR5A1Unorm
+  case 55:  // R32Float
+  case 60:  // RG16Unorm
+  case 62:  // RG16Snorm
+  case 65:  // RG16Float
+  case 70:  // RGBA8Unorm
+  case 71:  // RGBA8Unorm_sRGB
+  case 72:  // RGBA8Snorm
+  case 80:  // BGRA8Unorm
+  case 81:  // BGRA8Unorm_sRGB
+  case 90:  // RGB10A2Unorm
+  case 92:  // RG11B10Float
+  case 93:  // RGB9E5Float
+  case 94:  // BGR10A2Unorm
+  case 554: // BGR10_XR
+  case 555: // BGR10_XR_sRGB
+  case 105: // RG32Float
+  case 110: // RGBA16Unorm
+  case 112: // RGBA16Snorm
+  case 115: // RGBA16Float
+  case 552: // BGRA10_XR
+  case 553: // BGRA10_XR_sRGB
+  case 125: // RGBA32Float
+  case 130: // BC1_RGBA
+  case 131: // BC1_RGBA_sRGB
+  case 132: // BC2_RGBA
+  case 133: // BC2_RGBA_sRGB
+  case 134: // BC3_RGBA
+  case 135: // BC3_RGBA_sRGB
+  case 140: // BC4_RUnorm
+  case 141: // BC4_RSnorm
+  case 142: // BC5_RGUnorm
+  case 143: // BC5_RGSnorm
+  case 150: // BC6H_RGBFloat
+  case 151: // BC6H_RGBUfloat
+  case 152: // BC7_RGBAUnorm
+  case 153: // BC7_RGBAUnorm_sRGB
+    return 1;
+  default:
+    return 0;
+  }
+}
+
 /* Shader cache: airconv's output for a shader, keyed by its bytecode and every compilation
  * argument that affects the result, so later runs skip the conversion. */
 inline bool
-HashCompileArguments(Sha1HashState &h, const void *pArgs, const char *function_name) {
-  // bump when the converter's output changes
-  h.update("gmac-d3d12-1", 12);
-  h.update(function_name, strlen(function_name));
+HashCompileArguments(Sha1HashState &h, const void *pArgs, const char *stage_tag) {
+  // bump when the converter's output or canonical key format changes
+  h.update("gmac-d3d12-2", 12);
+  h.update(stage_tag, strlen(stage_tag));
   for (auto arg = (const SM50_SHADER_COMPILATION_ARGUMENT_DATA *)pArgs; arg;
        arg = (const SM50_SHADER_COMPILATION_ARGUMENT_DATA *)arg->next) {
     h.update(arg->type);
@@ -76,7 +164,10 @@ HashCompileArguments(Sha1HashState &h, const void *pArgs, const char *function_n
       h.update(data->dual_source_blending);
       h.update(data->disable_depth_output);
       h.update(data->unorm_output_reg_mask);
-      h.update(data->pixel_formats);
+      uint8_t canonical_formats[8];
+      for (unsigned i = 0; i < 8; i++)
+        canonical_formats[i] = CanonicalPixelFormatComponentType(data->pixel_formats[i]);
+      h.update(canonical_formats);
       break;
     }
     case SM50_SHADER_IA_INPUT_LAYOUT: {
@@ -110,29 +201,42 @@ D3D12ShaderCache() {
   return ShaderCache::getInstance(WMTMetal310);
 }
 
+inline std::string
+MakeD3D12FunctionName(const char *stage_prefix, const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1) {
+  return std::string(stage_prefix) + "_" + bytecode_sha1.string().substr(0, 8) + "_" +
+         args_sha1.string().substr(0, 8);
+}
+
 inline WMT::Reference<WMT::DispatchData>
-LoadCachedShader(const void *bytecode, size_t length, const void *pArgs, const char *function_name) {
-  Sha1HashState h;
-  if (!HashCompileArguments(h, pArgs, function_name))
-    return {};
-  auto key = std::make_pair(Sha1HashState::compute(bytecode, length), h.final());
-  auto reader = D3D12ShaderCache().getReader();
-  if (!reader)
-    return {};
-  return reader->get(key);
+LoadCachedShaderByDigest(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1) {
+  auto key = std::make_pair(bytecode_sha1, args_sha1);
+  auto result = D3D12ShaderCache().get(key);
+  if (result)
+    PipelineStats::getInstance().recordShaderCacheHit();
+  else
+    PipelineStats::getInstance().recordShaderCacheMiss();
+  return result;
 }
 
 inline void
-StoreCachedShader(
-    const void *bytecode, size_t length, const void *pArgs, const char *function_name, WMT::DispatchData data
-) {
-  Sha1HashState h;
-  if (!HashCompileArguments(h, pArgs, function_name))
-    return;
-  auto key = std::make_pair(Sha1HashState::compute(bytecode, length), h.final());
-  auto writer = D3D12ShaderCache().getWriter();
-  if (writer)
-    writer->set(key, data);
+StoreCachedShaderByDigest(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1, WMT::DispatchData data) {
+  auto key = std::make_pair(bytecode_sha1, args_sha1);
+  D3D12ShaderCache().set(key, data);
+}
+
+struct CachedReflectionBlob {
+  uint32_t magic;
+  uint32_t version;
+  MTL_SHADER_REFLECTION reflection;
+};
+
+constexpr uint32_t kCachedReflectionMagic = 0x52464C31u; // 'RFL1'
+constexpr uint32_t kCachedReflectionVersion = 1u;
+
+inline Sha1Digest
+ReflectionTagDigest() {
+  static const Sha1Digest tag = Sha1HashState::compute("gmac-d3d12-refl-1", 17);
+  return tag;
 }
 
 /* DXMT_SKIP_SHADERS is a comma-separated list of shader hashes (as named by the
@@ -177,6 +281,10 @@ public:
 
   operator sm50_shader_t() {
     return sm50_shader_;
+  }
+
+  explicit operator bool() const {
+    return static_cast<bool>(sm50_shader_);
   }
 
   ~SM50Shader() {

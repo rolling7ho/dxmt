@@ -435,6 +435,13 @@ struct unixcall_mtldevice_newicb {
   obj_handle_t ret;
 };
 
+struct unixcall_dispatchdata_copybytes {
+  obj_handle_t data;
+  struct WMTMemoryPointer dst;
+  uint64_t dst_size;
+  uint64_t ret_size;
+};
+
 #pragma pack(pop)
 
 #endif

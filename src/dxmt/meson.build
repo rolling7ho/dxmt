@@ -17,6 +17,7 @@ dxmt_src = [
   'dxmt_sampler.cpp',
   'dxmt_resource_initializer.cpp',
   'dxmt_shader_cache.cpp',
+  'dxmt_binary_archive.cpp',
   'dxmt_scaler.cpp',
   'dxmt_subresource.cpp',
   'dxmt_deptrack.cpp',

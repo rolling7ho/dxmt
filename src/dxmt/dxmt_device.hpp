@@ -1,4 +1,5 @@
 #pragma once
+#include "dxmt_binary_archive.hpp"
 #include "dxmt_command_queue.hpp"
 #include <memory>
 
@@ -12,6 +13,7 @@ public:
   virtual CommandQueue& queue() = 0;
   virtual WMTMetalVersion metalVersion() = 0;
   virtual uint64_t maxObjectThreadgroups() = 0;
+  virtual PipelineBinaryArchive& binaryArchive() = 0;
 };
 
 struct DEVICE_DESC {

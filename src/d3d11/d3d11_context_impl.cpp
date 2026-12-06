@@ -34,10 +34,13 @@
 #include "dxmt_buffer.hpp"
 #include "dxmt_context.hpp"
 #include "dxmt_format.hpp"
+#include "dxmt_pipeline_stats.hpp"
 #include "dxmt_ring_bump_allocator.hpp"
 #include "dxmt_staging.hpp"
 #include "d3d11_resource.hpp"
 #include "dxmt_texture.hpp"
+#include "config/config.hpp"
+#include "util_env.hpp"
 #include "util_flags.hpp"
 #include "util_math.hpp"
 #include "util_win32_compat.h"
@@ -4725,14 +4728,25 @@ public:
     }
 
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext &enc) {
+      static const bool async_pso = (env::getEnvVar("DXMT_ASYNC_PSO") == "1") ||
+                                    Config::getInstance().getOption<bool>("d3d11.asyncPipelineCompilation", false);
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_tessellation = 1;
       MTL_COMPILED_TESSELLATION_MESH_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
+      if (async_pso) {
+        if (!pso->TryGetPipeline(&GraphicsPipeline)) {
+          PipelineStats::getInstance().recordAsyncDrawSkipped();
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+          cmd.type = WMTRenderCommandSetPSO;
+          cmd.pso = NULL_OBJECT_HANDLE;
+          render_encoder->last_pso = {};
+          return;
+        }
+      } else {
+        pso->GetPipeline(&GraphicsPipeline); // may block
+      }
       enc.tess_num_output_control_point_element = GraphicsPipeline.NumControlPointOutputElement;
       enc.tess_threads_per_patch = GraphicsPipeline.ThreadsPerPatch;
-      if (!GraphicsPipeline.PipelineState)
-        return;
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -4773,12 +4787,23 @@ public:
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
     device->CreateGeometryPipeline(&pipelineDesc, &pipeline);
     EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+      static const bool async_pso = (env::getEnvVar("DXMT_ASYNC_PSO") == "1") ||
+                                    Config::getInstance().getOption<bool>("d3d11.asyncPipelineCompilation", false);
       auto render_encoder = enc.currentRenderEncoder();
       render_encoder->use_geometry = 1;
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
-        return;
+      if (async_pso) {
+        if (!pso->TryGetPipeline(&GraphicsPipeline)) {
+          PipelineStats::getInstance().recordAsyncDrawSkipped();
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+          cmd.type = WMTRenderCommandSetPSO;
+          cmd.pso = NULL_OBJECT_HANDLE;
+          render_encoder->last_pso = {};
+          return;
+        }
+      } else {
+        pso->GetPipeline(&GraphicsPipeline); // may block
+      }
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;
@@ -4829,12 +4854,24 @@ public:
     MTL_GRAPHICS_PIPELINE_DESC pipelineDesc;
     InitializeGraphicsPipelineDesc<IndexedDraw>(pipelineDesc);
 
+    bool allow_async = pipelineDesc.SOLayout == nullptr;
     device->CreateGraphicsPipeline(&pipelineDesc, &pipeline);
-    EmitST([pso = std::move(pipeline)](ArgumentEncodingContext& enc) {
+    EmitST([pso = std::move(pipeline), allow_async](ArgumentEncodingContext& enc) {
+      static const bool async_pso = (env::getEnvVar("DXMT_ASYNC_PSO") == "1") ||
+                                    Config::getInstance().getOption<bool>("d3d11.asyncPipelineCompilation", false);
       MTL_COMPILED_GRAPHICS_PIPELINE GraphicsPipeline{};
-      pso->GetPipeline(&GraphicsPipeline); // may block
-      if (!GraphicsPipeline.PipelineState)
-        return;
+      if (async_pso && allow_async) {
+        if (!pso->TryGetPipeline(&GraphicsPipeline)) {
+          PipelineStats::getInstance().recordAsyncDrawSkipped();
+          auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
+          cmd.type = WMTRenderCommandSetPSO;
+          cmd.pso = NULL_OBJECT_HANDLE;
+          enc.currentRenderEncoder()->last_pso = {};
+          return;
+        }
+      } else {
+        pso->GetPipeline(&GraphicsPipeline); // may block
+      }
       auto &cmd = enc.encodeRenderCommand<wmtcmd_render_setpso>();
       cmd.type = WMTRenderCommandSetPSO;
       cmd.pso = GraphicsPipeline.PipelineState;

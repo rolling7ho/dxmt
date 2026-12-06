@@ -24,6 +24,7 @@
 #include "dxgi1_2.h"
 #include "dxgi_interfaces.h"
 #include "airconv_public.h"
+#include "dxmt_binary_archive.hpp"
 #include "dxmt_buffer.hpp"
 #include "dxmt_command.hpp"
 #include "dxmt_fence.hpp"
@@ -31,6 +32,7 @@
 #include "dxmt_presenter.hpp"
 #include "dxmt_texture.hpp"
 #include "log/log.hpp"
+#include "sha1/sha1_util.hpp"
 
 #define IMPLEMENT_ME                                                                                                   \
   do {                                                                                                                 \
@@ -138,6 +140,14 @@ class MTLD3D12QueryHeap : public ID3D12QueryHeap {
 public:
 };
 
+class D3D12PipelineWork {
+public:
+  virtual ~D3D12PipelineWork() {}
+  virtual D3D12PipelineWork *RunPipelineWork() = 0;
+  virtual bool GetIsDone() = 0;
+  virtual void SetIsDone(bool state) = 0;
+};
+
 class MTLD3D12PipelineState : public ID3D12PipelineState {
 public:
   UINT IsComputePipelineState;
@@ -164,6 +174,10 @@ public:
 
   virtual WMT::DepthStencilState GetDepthStencilState(UINT DSVPlanar, UINT DSVReadonlyFlags) = 0;
 
+  virtual bool IsReady() const = 0;
+  virtual WMT::RenderPipelineState TryGetPSO() = 0;
+  virtual WMT::RenderPipelineState WaitAndGetPSO() = 0;
+
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
 };
@@ -172,6 +186,11 @@ class MTLD3D12ComputePipelineState : public MTLD3D12PipelineState {
 public:
   WMT::Reference<WMT::ComputePipelineState> pso;
   WMTSize threadgroup_size;
+
+  virtual bool IsReady() const = 0;
+  virtual WMT::ComputePipelineState TryGetPSO() = 0;
+  virtual WMT::ComputePipelineState WaitAndGetPSO() = 0;
+  virtual WMTSize WaitAndGetThreadgroupSize() = 0;
 
   virtual void AddRefPrivate() = 0;
   virtual void ReleasePrivate() = 0;
@@ -203,6 +222,20 @@ public:
   virtual InternalCommandLibrary& GetLib() = 0;
 
   virtual FormatCapability GetMTLPixelFormatCapability(WMTPixelFormat Format) = 0;
+
+  virtual void SubmitPipelineWork(D3D12PipelineWork *work) = 0;
+
+  virtual PipelineBinaryArchive &GetBinaryArchive() = 0;
+
+  virtual WMT::DepthStencilState GetOrCreateDepthStencilState(const WMTDepthStencilInfo &info) = 0;
+
+  virtual bool TryGetCachedReflection(const Sha1Digest &sha1, MTL_SHADER_REFLECTION &refl) = 0;
+
+  virtual void StoreCachedReflection(const Sha1Digest &sha1, const MTL_SHADER_REFLECTION &refl) = 0;
+
+  virtual WMT::Reference<WMT::Function> LookupCachedFunction(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1) = 0;
+
+  virtual void StoreCachedFunction(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1, WMT::Function func) = 0;
 
   EventListener event_listener;
 

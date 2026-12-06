@@ -18,19 +18,275 @@
 
 #include "d3d12_device.hpp"
 #include "d3d12_device_child.hpp"
+#include "d3d12_pipeline.hpp"
 #include "Metal.hpp"
 #include "com/com_pointer.hpp"
 #include "com/com_object.hpp"
 #include "dxgi_interfaces.h"
 #include "dxmt_format.hpp"
+#include "dxmt_tasks.hpp"
 #include "log/log.hpp"
+#include <cstring>
 #include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include "d3d10_1.h"
 #include "d3d11_4.h"
 
 namespace dxmt {
 
 const GUID kD3D12DeviceDownlevelUUID = {0x74eaee3f, 0x2f4b, 0x476d, {0x82, 0xba, 0x2b, 0x85, 0xcb, 0x49, 0xe3, 0x10}};
+
+template <> struct task_trait<D3D12PipelineWork *> {
+  D3D12PipelineWork *
+  run_task(D3D12PipelineWork *task) {
+    return task->RunPipelineWork();
+  }
+  bool
+  get_done(D3D12PipelineWork *task) {
+    return task->GetIsDone();
+  }
+  void
+  set_done(D3D12PipelineWork *task) {
+    task->SetIsDone(true);
+  }
+};
+
+struct D3D12DepthStencilKey {
+  WMTDepthStencilInfo info;
+  bool
+  operator==(const D3D12DepthStencilKey &rhs) const {
+    return std::memcmp(&info, &rhs.info, sizeof(info)) == 0;
+  }
+};
+
+struct D3D12DepthStencilKeyHash {
+  size_t
+  operator()(const D3D12DepthStencilKey &k) const noexcept {
+    const auto *p = reinterpret_cast<const uint8_t *>(&k.info);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < sizeof(k.info); i++)
+      h = (h ^ p[i]) * 1099511628211ull;
+    return static_cast<size_t>(h);
+  }
+};
+
+struct D3D12FunctionCacheKey {
+  Sha1Digest bytecode;
+  Sha1Digest args;
+  bool
+  operator==(const D3D12FunctionCacheKey &rhs) const {
+    return bytecode == rhs.bytecode && args == rhs.args;
+  }
+};
+
+struct D3D12FunctionCacheKeyHash {
+  size_t
+  operator()(const D3D12FunctionCacheKey &k) const noexcept {
+    size_t h1 = std::hash<Sha1Digest>{}(k.bytecode);
+    size_t h2 = std::hash<Sha1Digest>{}(k.args);
+    return h1 ^ (h2 + 0x9e3779b97f4a7c15ull + (h1 << 6) + (h1 >> 2));
+  }
+};
+
+constexpr uint32_t kD3D12PipelineLibraryMagic = 0x474D504Cu; // 'GMPL'
+constexpr uint32_t kD3D12PipelineLibraryVersion = 1u;
+
+class MTLD3D12PipelineLibraryImpl : public MTLD3D12DeviceChild<ID3D12PipelineLibrary1> {
+  dxmt::mutex mutex_;
+  std::unordered_map<std::wstring, Com<ID3D12PipelineState>> live_pipelines_;
+  std::unordered_set<std::wstring> known_names_;
+
+public:
+  MTLD3D12PipelineLibraryImpl(MTLD3D12Device *pDevice) : MTLD3D12DeviceChild<ID3D12PipelineLibrary1>(pDevice) {}
+
+  HRESULT
+  InitializeFromBlob(const void *blob, SIZE_T blob_size) {
+    if (!blob || blob_size == 0)
+      return S_OK;
+    if (blob_size < sizeof(uint32_t) * 3)
+      return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    const uint8_t *cur = static_cast<const uint8_t *>(blob);
+    const uint8_t *end = cur + blob_size;
+    uint32_t magic = 0, version = 0, count = 0;
+    std::memcpy(&magic, cur, sizeof(magic));
+    cur += sizeof(magic);
+    std::memcpy(&version, cur, sizeof(version));
+    cur += sizeof(version);
+    std::memcpy(&count, cur, sizeof(count));
+    cur += sizeof(count);
+    if (magic != kD3D12PipelineLibraryMagic || version != kD3D12PipelineLibraryVersion)
+      return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+    for (uint32_t i = 0; i < count; i++) {
+      if (cur + sizeof(uint32_t) > end)
+        return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+      uint32_t char_count = 0;
+      std::memcpy(&char_count, cur, sizeof(char_count));
+      cur += sizeof(char_count);
+      size_t byte_len = (size_t)char_count * sizeof(uint16_t);
+      if (cur + byte_len > end)
+        return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
+      std::wstring name;
+      name.resize(char_count);
+      for (uint32_t c = 0; c < char_count; c++) {
+        uint16_t ch = 0;
+        std::memcpy(&ch, cur + c * sizeof(uint16_t), sizeof(uint16_t));
+        name[c] = static_cast<wchar_t>(ch);
+      }
+      cur += byte_len;
+      known_names_.insert(std::move(name));
+    }
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  QueryInterface(REFIID riid, void **ppvObject) override {
+    if (ppvObject == nullptr)
+      return E_POINTER;
+    *ppvObject = nullptr;
+    if (riid == __uuidof(IUnknown) || riid == __uuidof(ID3D12Object) || riid == __uuidof(ID3D12DeviceChild) ||
+        riid == __uuidof(ID3D12PipelineLibrary) || riid == __uuidof(ID3D12PipelineLibrary1)) {
+      *ppvObject = ref(this);
+      return S_OK;
+    }
+    return E_NOINTERFACE;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  StorePipeline(const WCHAR *name, ID3D12PipelineState *pipeline) override {
+    if (!name || !pipeline)
+      return E_INVALIDARG;
+    std::wstring key(name);
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    if (live_pipelines_.contains(key))
+      return E_INVALIDARG;
+    live_pipelines_.emplace(key, pipeline);
+    known_names_.insert(std::move(key));
+    return S_OK;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  LoadGraphicsPipeline(
+      const WCHAR *name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state
+  ) override {
+    if (!name || !desc || !pipeline_state)
+      return E_INVALIDARG;
+    *pipeline_state = nullptr;
+    std::wstring key(name);
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (auto it = live_pipelines_.find(key); it != live_pipelines_.end())
+        return it->second->QueryInterface(riid, pipeline_state);
+      if (!known_names_.contains(key))
+        return E_INVALIDARG;
+    }
+    Com<ID3D12PipelineState> created;
+    HRESULT hr = device_->CreateGraphicsPipelineState(desc, IID_PPV_ARGS(&created));
+    if (FAILED(hr))
+      return hr;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      live_pipelines_.emplace(std::move(key), created);
+    }
+    return created->QueryInterface(riid, pipeline_state);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  LoadComputePipeline(
+      const WCHAR *name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *desc, REFIID riid, void **pipeline_state
+  ) override {
+    if (!name || !desc || !pipeline_state)
+      return E_INVALIDARG;
+    *pipeline_state = nullptr;
+    std::wstring key(name);
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (auto it = live_pipelines_.find(key); it != live_pipelines_.end())
+        return it->second->QueryInterface(riid, pipeline_state);
+      if (!known_names_.contains(key))
+        return E_INVALIDARG;
+    }
+    Com<ID3D12PipelineState> created;
+    HRESULT hr = device_->CreateComputePipelineState(desc, IID_PPV_ARGS(&created));
+    if (FAILED(hr))
+      return hr;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      live_pipelines_.emplace(std::move(key), created);
+    }
+    return created->QueryInterface(riid, pipeline_state);
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  LoadPipeline(
+      const WCHAR *name, const D3D12_PIPELINE_STATE_STREAM_DESC *desc, REFIID riid, void **pipeline_state
+  ) override {
+    if (!name || !desc || !pipeline_state)
+      return E_INVALIDARG;
+    *pipeline_state = nullptr;
+    std::wstring key(name);
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      if (auto it = live_pipelines_.find(key); it != live_pipelines_.end())
+        return it->second->QueryInterface(riid, pipeline_state);
+      if (!known_names_.contains(key))
+        return E_INVALIDARG;
+    }
+    Com<ID3D12PipelineState> created;
+    HRESULT hr = device_->CreatePipelineState(desc, IID_PPV_ARGS(&created));
+    if (FAILED(hr))
+      return hr;
+    {
+      std::lock_guard<dxmt::mutex> lock(mutex_);
+      live_pipelines_.emplace(std::move(key), created);
+    }
+    return created->QueryInterface(riid, pipeline_state);
+  }
+
+  SIZE_T STDMETHODCALLTYPE
+  GetSerializedSize() override {
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    SIZE_T size = sizeof(uint32_t) * 3;
+    for (const auto &name : known_names_)
+      size += sizeof(uint32_t) + name.size() * sizeof(uint16_t);
+    return size;
+  }
+
+  HRESULT STDMETHODCALLTYPE
+  Serialize(void *data, SIZE_T data_size_in_bytes) override {
+    if (!data)
+      return E_INVALIDARG;
+    std::lock_guard<dxmt::mutex> lock(mutex_);
+    SIZE_T needed = sizeof(uint32_t) * 3;
+    for (const auto &name : known_names_)
+      needed += sizeof(uint32_t) + name.size() * sizeof(uint16_t);
+    if (data_size_in_bytes < needed)
+      return E_INVALIDARG;
+    uint8_t *cur = static_cast<uint8_t *>(data);
+    uint32_t magic = kD3D12PipelineLibraryMagic;
+    uint32_t version = kD3D12PipelineLibraryVersion;
+    uint32_t count = static_cast<uint32_t>(known_names_.size());
+    std::memcpy(cur, &magic, sizeof(magic));
+    cur += sizeof(magic);
+    std::memcpy(cur, &version, sizeof(version));
+    cur += sizeof(version);
+    std::memcpy(cur, &count, sizeof(count));
+    cur += sizeof(count);
+    for (const auto &name : known_names_) {
+      uint32_t char_count = static_cast<uint32_t>(name.size());
+      std::memcpy(cur, &char_count, sizeof(char_count));
+      cur += sizeof(char_count);
+      for (wchar_t ch : name) {
+        uint16_t u16 = static_cast<uint16_t>(ch);
+        std::memcpy(cur, &u16, sizeof(u16));
+        cur += sizeof(u16);
+      }
+    }
+    return S_OK;
+  }
+};
 
 HRESULT PopulateWMTTextureInfo(WMT::Device Device, WMTTextureInfo &InfoOut, const D3D12_RESOURCE_DESC &Desc);
 
@@ -47,6 +303,20 @@ class MTLD3D12DeviceImpl : public MTLD3D12Object<ComObject<MTLD3D12Device>> {
   InternalCommandLibrary command_library;
   FormatCapabilityInspector format_inspector_;
 
+  std::unique_ptr<PipelineBinaryArchive> binary_archive_;
+
+  dxmt::mutex dsso_cache_mutex_;
+  std::unordered_map<D3D12DepthStencilKey, WMT::Reference<WMT::DepthStencilState>, D3D12DepthStencilKeyHash> dsso_cache_;
+
+  dxmt::mutex refl_cache_mutex_;
+  std::unordered_map<Sha1Digest, MTL_SHADER_REFLECTION> refl_cache_;
+
+  dxmt::mutex func_cache_mutex_;
+  std::unordered_map<D3D12FunctionCacheKey, WMT::Reference<WMT::Function>, D3D12FunctionCacheKeyHash> func_cache_;
+
+  // Declared last so worker threads join before caches, binary_archive_, and adapter_ are destroyed.
+  task_scheduler<D3D12PipelineWork *> pipeline_scheduler_;
+
 public:
   MTLD3D12DeviceImpl(IMTLDXGIAdapter *adapter) : adapter_(adapter), command_library(adapter_->GetMTLDevice()) {}
 
@@ -54,20 +324,110 @@ public:
 
   HRESULT
   Initialize() {
+    auto metal = adapter_->GetMTLDevice();
+    uint64_t macos_major = 0, macos_minor = 0;
+    WMTGetOSVersion(&macos_major, &macos_minor, nullptr);
+    if (metal.supportsFamily(WMTGPUFamilyApple7) ||
+        !(macos_major >= 16 && macos_major <= 26 && macos_minor < 2)) {
+      metal.setShouldMaximizeConcurrentCompilation(true);
+    }
+
+    binary_archive_ = std::make_unique<PipelineBinaryArchive>(metal, WMTMetal310, "d3d12");
+
     WMT::Reference<WMT::Error> err;
-    residency_set_ = adapter_->GetMTLDevice().newResidencySet(0, err);
+    residency_set_ = metal.newResidencySet(0, err);
     if (!residency_set_) {
       ERR("Failed to create MTLResidencySet: ", err.description().getUTF8String());
       return E_FAIL;
     }
     format_inspector_.Inspect(GetMTLDevice());
-    
+
     WMTDepthStencilInfo info{};
     info.depth_compare_function = WMTCompareFunctionAlways;
-    default_depth_stencil_state = GetMTLDevice().newDepthStencilState(info);
+    default_depth_stencil_state = GetOrCreateDepthStencilState(info);
 
     return S_OK;
   };
+
+  void
+  SubmitPipelineWork(D3D12PipelineWork *work) override {
+    pipeline_scheduler_.submit(work);
+  }
+
+  PipelineBinaryArchive &
+  GetBinaryArchive() override {
+    return *binary_archive_;
+  }
+
+  WMT::DepthStencilState
+  GetOrCreateDepthStencilState(const WMTDepthStencilInfo &info) override {
+    D3D12DepthStencilKey key{};
+    std::memset(&key, 0, sizeof(key));
+    key.info = info;
+    {
+      std::lock_guard<dxmt::mutex> lock(dsso_cache_mutex_);
+      if (auto it = dsso_cache_.find(key); it != dsso_cache_.end())
+        return it->second;
+    }
+    auto created = GetMTLDevice().newDepthStencilState(info);
+    std::lock_guard<dxmt::mutex> lock(dsso_cache_mutex_);
+    auto [it, _] = dsso_cache_.emplace(key, std::move(created));
+    return it->second;
+  }
+
+  bool
+  TryGetCachedReflection(const Sha1Digest &sha1, MTL_SHADER_REFLECTION &refl) override {
+    {
+      std::lock_guard<dxmt::mutex> lock(refl_cache_mutex_);
+      if (auto it = refl_cache_.find(sha1); it != refl_cache_.end()) {
+        refl = it->second;
+        return true;
+      }
+    }
+    auto key = std::make_pair(sha1, ReflectionTagDigest());
+    auto data = D3D12ShaderCache().get(key);
+    if (!data)
+      return false;
+    CachedReflectionBlob blob{};
+    if (data.copyBytes(&blob, sizeof(blob)) == sizeof(blob) && blob.magic == kCachedReflectionMagic &&
+        blob.version == kCachedReflectionVersion) {
+      refl = blob.reflection;
+      std::lock_guard<dxmt::mutex> lock(refl_cache_mutex_);
+      refl_cache_.emplace(sha1, refl);
+      return true;
+    }
+    return false;
+  }
+
+  void
+  StoreCachedReflection(const Sha1Digest &sha1, const MTL_SHADER_REFLECTION &refl) override {
+    {
+      std::lock_guard<dxmt::mutex> lock(refl_cache_mutex_);
+      refl_cache_.insert_or_assign(sha1, refl);
+    }
+    CachedReflectionBlob blob{kCachedReflectionMagic, kCachedReflectionVersion, refl};
+    auto data = WMT::MakeDispatchData(&blob, sizeof(blob));
+    auto key = std::make_pair(sha1, ReflectionTagDigest());
+    D3D12ShaderCache().set(key, data);
+  }
+
+  WMT::Reference<WMT::Function>
+  LookupCachedFunction(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1) override {
+    D3D12FunctionCacheKey key{bytecode_sha1, args_sha1};
+    std::lock_guard<dxmt::mutex> lock(func_cache_mutex_);
+    if (auto it = func_cache_.find(key); it != func_cache_.end())
+      return it->second;
+    return {};
+  }
+
+  void
+  StoreCachedFunction(const Sha1Digest &bytecode_sha1, const Sha1Digest &args_sha1, WMT::Function func) override {
+    if (!func)
+      return;
+    D3D12FunctionCacheKey key{bytecode_sha1, args_sha1};
+    std::lock_guard<dxmt::mutex> lock(func_cache_mutex_);
+    func_cache_.emplace(key, WMT::Reference<WMT::Function>(func));
+  }
 
   WMT::Device
   GetMTLDevice() {
@@ -854,7 +1214,14 @@ public:
 
   HRESULT STDMETHODCALLTYPE
   CreatePipelineLibrary(const void *blob, SIZE_T blob_size, REFIID iid, void **lib) {
-    return E_NOTIMPL;
+    if (!lib)
+      return E_POINTER;
+    *lib = nullptr;
+    auto library = Com(new MTLD3D12PipelineLibraryImpl(this));
+    HRESULT hr = library->InitializeFromBlob(blob, blob_size);
+    if (FAILED(hr))
+      return hr;
+    return library->QueryInterface(iid, lib);
   };
 
   HRESULT STDMETHODCALLTYPE

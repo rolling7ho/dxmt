@@ -82,6 +82,8 @@ MTLD3D12CommandAllocatorImpl::Initialize() {
   encoder_count_ = 0;
 
   icb_.clear();
+  referenced_render_psos_.clear();
+  referenced_compute_psos_.clear();
 
   copy_temp_allocator_.free_blocks(copy_temp_version_++);
 
@@ -178,11 +180,12 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
 
   auto data = reinterpret_cast<IndirectComputeCommandData *>(Ptr);
 
+  auto tgsize = pPSO->WaitAndGetThreadgroupSize();
   data->cmd_buf = info.gpu_resource_id;
   data->max_count = MaxCount;
-  data->tgsize_x = pPSO->threadgroup_size.width;
-  data->tgsize_y = pPSO->threadgroup_size.height;
-  data->tgsize_z = pPSO->threadgroup_size.depth;
+  data->tgsize_x = tgsize.width;
+  data->tgsize_y = tgsize.height;
+  data->tgsize_z = tgsize.depth;
 
   {
     // populated outside
@@ -218,10 +221,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectComputeCommand(MTLD3D12CommandSignat
     cmd_dispatch_res.type = WMTComputeCommandDispatch;
     cmd_dispatch_res.size = {1, 1, 1};
 
-    auto &cmd_setpso = EncodeComputeCommand<wmtcmd_compute_setpso>();
-    cmd_setpso.type = WMTComputeCommandSetPSO;
-    cmd_setpso.pso = pPSO->pso;
-    cmd_setpso.threadgroup_size = pPSO->threadgroup_size; // not really used
+    EncodeComputeSetPSO(pPSO);
   }
 
   auto &cmd = EncodeComputeCommand<wmtcmd_compute_executecommands>();
@@ -321,9 +321,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     cmd_use_heap_render.usage = WMTResourceUsageRead;
     cmd_use_heap_render.resource = gpu_heap_buffer_;
 
-    auto &cmd_setpso_render = EncodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_setpso_render.type = WMTRenderCommandSetPSO;
-    cmd_setpso_render.pso = pPSO->pso;
+    EncodeRenderSetPSO(pPSO);
   } else
   {
     /**
@@ -362,9 +360,7 @@ MTLD3D12CommandAllocatorImpl::EncodeIndirectRenderCommand(
     cmd_barrier.stages_after = WMTRenderStageVertex;
     cmd_barrier.stages_before = WMTRenderStageVertex;
 
-    auto &cmd_setpso = EncodeRenderCommand<wmtcmd_render_setpso>();
-    cmd_setpso.type = WMTRenderCommandSetPSO;
-    cmd_setpso.pso = pPSO->pso;
+    EncodeRenderSetPSO(pPSO);
   }
 
   auto &cmd = EncodeRenderCommand<wmtcmd_render_executecommands>();

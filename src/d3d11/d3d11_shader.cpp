@@ -3,7 +3,9 @@
 #include "airconv_public.h"
 #include "config/config.hpp"
 #include "d3d11_input_layout.hpp"
+#include "dxmt_pipeline_stats.hpp"
 #include "sha1/sha1_util.hpp"
+#include <chrono>
 #include <mutex>
 
 namespace dxmt {
@@ -48,8 +50,14 @@ public:
   ThreadpoolWork *
   RunThreadpoolWork() {
     auto pool = WMT::MakeAutoreleasePool();
-    WMT::Reference<WMT::Error> err;
+    WMT::Error err;
     WMT::Reference<WMT::DispatchData> lib_data = shader_->find_cached_variant(variant_digest_);
+
+    if (lib_data != nullptr) {
+      PipelineStats::getInstance().recordShaderCacheHit();
+    } else {
+      PipelineStats::getInstance().recordShaderCacheMiss();
+    }
 
     while (lib_data != nullptr) {
       auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
@@ -72,17 +80,24 @@ public:
 
     if (!lib_data) {
       SM50_COMPILED_BITCODE bitcode;
+      auto t0 = std::chrono::steady_clock::now();
       sm50_bitcode_t compile_result = proc(func_name.c_str(), &sm50_common);
+      auto us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - t0
+      )
+                    .count();
+      PipelineStats::getInstance().recordAirconv(us);
 
       if (!compile_result)
         return this;
 
       SM50GetCompiledBitcode(compile_result, &bitcode);
       lib_data = WMT::MakeDispatchData(bitcode.Data, bitcode.Size);
-      auto library = device_->GetMTLDevice().newLibrary(lib_data, err);
+      WMT::Error lib_err;
+      auto library = device_->GetMTLDevice().newLibrary(lib_data, lib_err);
 
-      if (err) {
-        ERR("Failed to create MTLLibrary: ", err.description().getUTF8String());
+      if (lib_err) {
+        ERR("Failed to create MTLLibrary: ", lib_err.description().getUTF8String());
         shader_->dump();
         return this;
       }

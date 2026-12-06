@@ -373,9 +373,30 @@ public:
     if (FAILED(hr))
       return hr;
     FoldClears(entry);
+    // Avoid stalling Close() when any referenced PSO is still compiling on worker threads.
+    bool has_unready_pso = false;
+    for (EncoderData *cur = entry; cur && !has_unready_pso; cur = cur->next) {
+      if (cur->type == EncoderType::Render) {
+        auto *render = static_cast<RenderEncoderData *>(cur);
+        for (auto *fixup = render->pso_fixups; fixup; fixup = fixup->next) {
+          if (!fixup->pso->IsReady()) {
+            has_unready_pso = true;
+            break;
+          }
+        }
+      } else if (cur->type == EncoderType::Compute) {
+        auto *compute = static_cast<ComputeEncoderData *>(cur);
+        for (auto *fixup = compute->pso_fixups; fixup; fixup = fixup->next) {
+          if (!fixup->pso->IsReady()) {
+            has_unready_pso = true;
+            break;
+          }
+        }
+      }
+    }
     // Encoding now overlaps with the GPU's current work instead of delaying the next submission.
     static const bool preencode = env::getEnvVar("DXMT_PREENCODE") != "0";
-    if (preencode)
+    if (preencode && !has_unready_pso)
       if (auto queue = device_->preencode_queue.load())
         queue->PreEncode(this);
     return S_OK;
@@ -504,9 +525,7 @@ public:
       return DrawCallStatus::Invalid;
 
     if (dirty_state_.test(DirtyState::GraphicsPipelineState)) {
-      auto &cmd_setpso = allocator_->EncodeRenderCommand<wmtcmd_render_setpso>();
-      cmd_setpso.type = WMTRenderCommandSetPSO;
-      cmd_setpso.pso = pso_graphics_->pso;
+      allocator_->EncodeRenderSetPSO(pso_graphics_.ptr());
 
       auto &cmd_setdsso = allocator_->EncodeRenderCommand<wmtcmd_render_setdepthstencilstate>();
       cmd_setdsso.type = WMTRenderCommandSetDepthStencilState;
@@ -716,10 +735,7 @@ public:
         return false;
 
     if (dirty_state_.test(DirtyState::ComputePipelineState)) {
-      auto &cmd_setpso = allocator_->EncodeComputeCommand<wmtcmd_compute_setpso>();
-      cmd_setpso.type = WMTComputeCommandSetPSO;
-      cmd_setpso.pso = pso_compute_->pso;
-      cmd_setpso.threadgroup_size = pso_compute_->threadgroup_size;
+      allocator_->EncodeComputeSetPSO(pso_compute_.ptr());
       dirty_state_.clr(DirtyState::ComputePipelineState);
     }
 

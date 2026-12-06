@@ -2148,4 +2148,6 @@ WINEMETAL_API void MTLTexture_getBytes(
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 );
 
+WINEMETAL_API uint64_t DispatchData_copyBytes(obj_handle_t data, void *dst, uint64_t dst_size);
+
 #endif
