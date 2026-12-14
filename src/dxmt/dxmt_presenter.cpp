@@ -114,15 +114,21 @@ Presenter::changeGammaRamp(const DXMTGammaRamp *gamma_ramp) {
 
 Presenter::PresentState
 Presenter::synchronizeLayerProperties() {
-  uint64_t display_setting_version = 0;
+  auto now = std::chrono::steady_clock::now();
+  if (!display_setting_queried_ || !pso_valid.test() ||
+      (now - last_display_query_) >= std::chrono::milliseconds(500)) {
+    uint64_t display_setting_version = 0;
 
-  WMTQueryDisplaySettingForLayer(
-      layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
-  );
+    WMTQueryDisplaySettingForLayer(
+        layer_.handle, &display_setting_version, &display_colorspace_, &display_hdr_metadata_, &display_edr_value_
+    );
 
-  if (display_setting_version != display_setting_version_) {
-    display_setting_version_ = display_setting_version;
-    pso_valid.clear();
+    if (display_setting_version != display_setting_version_) {
+      display_setting_version_ = display_setting_version;
+      pso_valid.clear();
+    }
+    display_setting_queried_ = true;
+    last_display_query_ = now;
   }
 
   auto final_colorspace = display_setting_version_ > 0 ? display_colorspace_ : colorspace_;

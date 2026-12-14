@@ -15,6 +15,7 @@ public:
 private:
   bool protected_ = false;
   std::atomic_uint32_t owner_ = 0;
+  std::atomic_uint32_t waiters_ = 0;
   uint32_t counter_ = 0;
 };
 

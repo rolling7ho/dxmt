@@ -5,6 +5,7 @@
 #include "util_cpu_fence.hpp"
 #include "winemetal.h"
 #include <atomic>
+#include <chrono>
 
 namespace dxmt {
 
@@ -102,5 +103,7 @@ private:
   uint64_t frame_requested_ = 0;
   CpuFence frame_presented_ = 0;
   float sharpness_ = 0.0f;
+  bool display_setting_queried_ = false;
+  std::chrono::steady_clock::time_point last_display_query_{};
 };
 } // namespace dxmt
