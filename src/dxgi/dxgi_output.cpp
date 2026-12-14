@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <chrono>
 #include <numeric>
+#include <thread>
 
 #include "com/com_guid.hpp"
 #include "com/com_pointer.hpp"
@@ -276,7 +278,15 @@ public:
 
   HRESULT
   STDMETHODCALLTYPE
-  WaitForVBlank() final { return S_OK; }
+  WaitForVBlank() final {
+    int64_t period_ns = cachedRefreshPeriodNs();
+    auto now = std::chrono::steady_clock::now();
+    int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    int64_t remaining_ns = period_ns - (now_ns % period_ns);
+    if (remaining_ns > 0)
+      std::this_thread::sleep_for(std::chrono::nanoseconds(remaining_ns));
+    return S_OK;
+  }
 
   HRESULT
   STDMETHODCALLTYPE
@@ -634,11 +644,31 @@ public:
   }
 
 private:
+  int64_t cachedRefreshPeriodNs() {
+    auto now = std::chrono::steady_clock::now();
+    if (cached_period_ns_ == 0 || (now - last_mode_query_) >= std::chrono::seconds(1)) {
+      int64_t period_ns = 16666667; // 60 Hz fallback
+      wsi::WsiMode mode = {};
+      if (wsi::getCurrentDisplayMode(monitor_, &mode) && mode.refreshRate.numerator != 0 &&
+          mode.refreshRate.denominator != 0) {
+        period_ns =
+            (int64_t)mode.refreshRate.denominator * 1000000000LL / (int64_t)mode.refreshRate.numerator;
+        if (period_ns <= 0)
+          period_ns = 16666667;
+      }
+      cached_period_ns_ = period_ns;
+      last_mode_query_ = now;
+    }
+    return cached_period_ns_;
+  }
+
   Com<IMTLDXGIAdapter> adapter_ = nullptr;
   HMONITOR monitor_ = nullptr;
   WMTDisplayDescription native_desc_;
   DxgiOptions &options_;
   DXMTGammaRamp gamma_ramp_;
+  int64_t cached_period_ns_ = 0;
+  std::chrono::steady_clock::time_point last_mode_query_{};
 };
 
 Com<IDXGIOutput> CreateOutput(IMTLDXGIAdapter *pAadapter, HMONITOR monitor, DxgiOptions &options) {

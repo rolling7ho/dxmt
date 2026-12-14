@@ -135,7 +135,7 @@ class MTLD3D12SwapChain final : public MTLDXGISubObject<IDXGISwapChain4, MTLD3D1
   DXGI_SWAP_CHAIN_DESC1 desc_;
   D3D12_RESOURCE_DESC backbuffer_desc_;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreen_desc_;
-  HANDLE present_semaphore_;
+  HANDLE present_semaphore_ = nullptr;
   std::unique_ptr<CpuFence> frame_latency_fence_;
   WMT::Object native_view_;
   WMT::MetalLayer layer_weak_;
@@ -204,9 +204,8 @@ public:
     presenter = Rc(new Presenter(pDevice->GetMTLDevice(), layer_weak_, lib, scale_factor, desc_.SampleDesc.Count));
 
     frame_latency = kSwapchainLatency;
-    present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
-
     if (desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) {
+      present_semaphore_ = CreateSemaphore(nullptr, frame_latency, DXGI_MAX_SWAP_CHAIN_BUFFERS, nullptr);
       frame_latency_fence_ = std::make_unique<CpuFence>();
     }
 
@@ -252,7 +251,8 @@ public:
   ~MTLD3D12SwapChain() {
     WMT::ReleaseMetalView(native_view_);
     native_view_ = {};
-    CloseHandle(present_semaphore_);
+    if (present_semaphore_)
+      CloseHandle(present_semaphore_);
   };
 
   HRESULT
@@ -833,7 +833,7 @@ public:
     if (max_latency == 0 || max_latency > DXGI_MAX_SWAP_CHAIN_BUFFERS) {
       return E_INVALIDARG;
     }
-    if (max_latency > frame_latency) {
+    if (present_semaphore_ && max_latency > frame_latency) {
       ReleaseSemaphore(present_semaphore_, max_latency - frame_latency, nullptr);
     }
     frame_latency = max_latency;
@@ -851,7 +851,7 @@ public:
 
   HANDLE STDMETHODCALLTYPE
   GetFrameLatencyWaitableObject() override {
-    if (!(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
+    if (!present_semaphore_ || !(desc_.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) {
       return nullptr;
     }
 
